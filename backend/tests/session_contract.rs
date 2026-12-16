@@ -167,7 +167,15 @@ impl MockHost {
                     self.handle_callback(cb_id, &cb_method, cb_params, incoming.payload)
                         .await;
                 }
-                Message::CallbackConsumed { .. } => {}
+                Message::CallbackConsumed { .. } | Message::Suspend { .. } => {}
+                Message::Resume { id: call_id, epoch } => {
+                    write_frame(
+                        &mut self.writer,
+                        &Frame::control(Message::Resumed { id: call_id, epoch }),
+                    )
+                    .await
+                    .unwrap();
+                }
                 other => panic!("unexpected frame during {method}: {other:?}"),
             }
         }
