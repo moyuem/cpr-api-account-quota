@@ -412,17 +412,9 @@ impl AccountQuotaRecord {
     }
 
     /// 吸收来自宿主权威扫描/查询的一条已终结记录进入 durable，并移除对应 pending/running 项
-    pub fn absorb_authoritative_record(
-        &mut self,
-        request_id: &str,
-        completed_at_ms: i64,
-        cost_usd: UsdNano,
-        total_tokens: u64,
-        input_tokens: u64,
-        output_tokens: u64,
-        unknown_cost: bool,
-    ) -> bool {
-        if completed_at_ms < self.cycle_started_at_ms {
+    pub fn absorb_authoritative_record(&mut self, event: &PendingUsageEvent) -> bool {
+        let request_id = event.request_id.as_str();
+        if event.completed_at_ms < self.cycle_started_at_ms {
             return false;
         }
         if self.recent_absorbed_ids.iter().any(|id| id == request_id)
@@ -436,12 +428,14 @@ impl AccountQuotaRecord {
             return false;
         }
 
-        self.durable_cost_usd = self.durable_cost_usd.saturating_add(cost_usd);
-        self.durable_total_tokens = self.durable_total_tokens.saturating_add(total_tokens);
-        self.durable_input_tokens = self.durable_input_tokens.saturating_add(input_tokens);
-        self.durable_output_tokens = self.durable_output_tokens.saturating_add(output_tokens);
+        self.durable_cost_usd = self.durable_cost_usd.saturating_add(event.cost_usd);
+        self.durable_total_tokens = self.durable_total_tokens.saturating_add(event.total_tokens);
+        self.durable_input_tokens = self.durable_input_tokens.saturating_add(event.input_tokens);
+        self.durable_output_tokens = self
+            .durable_output_tokens
+            .saturating_add(event.output_tokens);
         self.durable_requests = self.durable_requests.saturating_add(1);
-        if unknown_cost {
+        if event.unknown_cost {
             self.durable_unknown_cost_requests =
                 self.durable_unknown_cost_requests.saturating_add(1);
         }
@@ -612,11 +606,13 @@ mod tests {
 
     #[test]
     fn dedup_and_multi_dimension_limit_evaluation() {
-        let mut cfg = PluginConfig::default();
-        cfg.default_max_cost_usd = Some(UsdNano::parse_decimal("1.0").unwrap());
-        cfg.default_max_requests = Some(3);
-        cfg.warning_percent = 80;
-        cfg.stop_percent = 100;
+        let cfg = PluginConfig {
+            default_max_cost_usd: Some(UsdNano::parse_decimal("1.0").unwrap()),
+            default_max_requests: Some(3),
+            warning_percent: 80,
+            stop_percent: 100,
+            ..PluginConfig::default()
+        };
 
         let mut rec = AccountQuotaRecord::new_initial("acct_1".into(), &cfg, 1_000);
         let ev1 = PendingUsageEvent {
@@ -675,15 +671,15 @@ mod tests {
 
         // 权威对账吸收 req_1 后总计保持不变（零双计）
         let before = rec.effective_usage();
-        assert!(rec.absorb_authoritative_record(
-            "req_1",
-            1_100,
-            UsdNano::parse_decimal("0.4").unwrap(),
-            1_000,
-            600,
-            400,
-            false,
-        ));
+        assert!(rec.absorb_authoritative_record(&PendingUsageEvent {
+            request_id: "req_1".into(),
+            completed_at_ms: 1_100,
+            cost_usd: UsdNano::parse_decimal("0.4").unwrap(),
+            total_tokens: 1_000,
+            input_tokens: 600,
+            output_tokens: 400,
+            unknown_cost: false,
+        }));
         let after = rec.effective_usage();
         assert_eq!(before, after);
 

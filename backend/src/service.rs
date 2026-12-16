@@ -43,7 +43,7 @@ const NON_API_CACHE_TTL_MS: i64 = 300_000;
 #[derive(Debug, Clone)]
 enum AccountCacheEntry {
     NonApi { checked_at_ms: i64 },
-    Api { record: Option<AccountQuotaRecord> },
+    Api { record: Option<Box<AccountQuotaRecord>> },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -347,10 +347,7 @@ impl QuotaEngine {
             // 1. 定时周期跨界自动重置 + 自动恢复原生启用状态
             if record.rollover_if_needed(&self.config, now_ms) {
                 let need_reenable = record.auto_disabled_by_plugin && !account.enabled;
-                if need_reenable && set_account_enabled(host, account_id, true).await.is_ok() {
-                    record.auto_disabled_by_plugin = false;
-                    record.auto_disabled_at_ms = None;
-                } else if !need_reenable {
+                if !need_reenable || set_account_enabled(host, account_id, true).await.is_ok() {
                     record.auto_disabled_by_plugin = false;
                     record.auto_disabled_at_ms = None;
                 }
@@ -864,23 +861,8 @@ impl QuotaEngine {
                 rec.add_tracked_running(running_id.clone());
             }
             for (req_id, data) in &terminal_rows {
-                if let Some((
-                    completed_at,
-                    cost_usd,
-                    total_tokens,
-                    input_tokens,
-                    output_tokens,
-                    unknown_cost,
-                )) = extract_record_data_usage(data, &self.config)
-                    && rec.absorb_authoritative_record(
-                        req_id,
-                        completed_at,
-                        cost_usd,
-                        total_tokens,
-                        input_tokens,
-                        output_tokens,
-                        unknown_cost,
-                    )
+                if let Some(event) = extract_record_data_usage(req_id, data, &self.config)
+                    && rec.absorb_authoritative_record(&event)
                 {
                     local_absorbed += 1;
                 }
@@ -973,7 +955,7 @@ impl QuotaEngine {
                     {
                         return Ok(None);
                     }
-                    AccountCacheEntry::Api { record } => return Ok(record.clone()),
+                    AccountCacheEntry::Api { record } => return Ok(record.as_deref().cloned()),
                     AccountCacheEntry::NonApi { .. } => {}
                 }
             }
@@ -1001,10 +983,12 @@ impl QuotaEngine {
     }
 
     async fn update_cache_api(&self, account_id: &str, record: Option<AccountQuotaRecord>) {
-        self.cache
-            .write()
-            .await
-            .insert(account_id.to_owned(), AccountCacheEntry::Api { record });
+        self.cache.write().await.insert(
+            account_id.to_owned(),
+            AccountCacheEntry::Api {
+                record: record.map(Box::new),
+            },
+        );
     }
 
     /// 针对单个账号执行乐观锁 CAS 更新，冲突自动重读重试，保证高并发不丢计数
@@ -1153,9 +1137,10 @@ fn extract_observer_usage(
 }
 
 fn extract_record_data_usage(
+    request_id: &str,
     data: &UsageRecordData,
     config: &PluginConfig,
-) -> Option<(i64, UsdNano, u64, u64, u64, bool)> {
+) -> Option<PendingUsageEvent> {
     let input_tokens = data.tokens.input_tokens.map_or(0, |c| c.get());
     let output_tokens = data.tokens.output_tokens.map_or(0, |c| c.get());
     let total_tokens = data
@@ -1177,14 +1162,15 @@ fn extract_record_data_usage(
     }
 
     let completed_at_ms = data.completed_at_ms.unwrap_or(data.started_at_ms);
-    Some((
+    Some(PendingUsageEvent {
+        request_id: request_id.to_owned(),
         completed_at_ms,
         cost_usd,
         total_tokens,
         input_tokens,
         output_tokens,
         unknown_cost,
-    ))
+    })
 }
 
 #[must_use]
