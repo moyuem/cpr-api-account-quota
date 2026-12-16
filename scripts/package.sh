@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+CPR_REV="${CPR_REV:-f19b3c6b37fbbabc66afac32de264c6ed2e6a863}"
+RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.1}"
+TARGET="${TARGET:-x86_64-unknown-linux-gnu}"
+BIN_NAME="cpr-api-account-quota"
+PLUGIN_CLI="${PLUGIN_CLI:-$ROOT_DIR/.tools/bin/cpr-plugin}"
+LOCK_FLAG=""
+if [[ -f backend/Cargo.lock ]]; then
+  LOCK_FLAG="--locked"
+fi
+
+echo "==> [1/6] Checking Rust formatting, clippy, and unit/session tests"
+cargo "+$RUST_TOOLCHAIN" fmt --manifest-path backend/Cargo.toml --check
+RUST_MIN_STACK=16777216 cargo "+$RUST_TOOLCHAIN" clippy --manifest-path backend/Cargo.toml --all-targets --all-features $LOCK_FLAG -- -D warnings
+RUST_MIN_STACK=16777216 cargo "+$RUST_TOOLCHAIN" test --manifest-path backend/Cargo.toml $LOCK_FLAG
+
+echo "==> [2/6] Building Vue management frontend"
+if [[ -f frontend/pnpm-lock.yaml ]]; then
+  pnpm --dir frontend install --frozen-lockfile
+else
+  pnpm --dir frontend install
+fi
+pnpm --dir frontend build
+
+echo "==> [3/6] Verifying CPR iframe HTML & asset size contract"
+if grep -qiE 'type=["'\'']module["'\'']|rel=["'\'']modulepreload["'\'']' frontend/dist/index.html; then
+  echo "ERROR: frontend/dist/index.html contains forbidden module script or modulepreload" >&2
+  exit 1
+fi
+for asset in frontend/dist/index.html frontend/dist/assets/app.js frontend/dist/assets/app.css; do
+  if [[ ! -f "$asset" ]]; then
+    echo "ERROR: expected frontend build asset missing: $asset" >&2
+    exit 1
+  fi
+  size=$(wc -c < "$asset")
+  if (( size > 1048576 )); then
+    echo "ERROR: $asset exceeds CPR 1 MiB single-asset limit ($size bytes)" >&2
+    exit 1
+  fi
+done
+
+echo "==> [4/6] Ensuring cpr-plugin CLI at rev $CPR_REV"
+if [[ ! -x "$PLUGIN_CLI" ]]; then
+  cargo "+$RUST_TOOLCHAIN" install --locked \
+    --git https://github.com/zyycn/codex-proxy-rs.git \
+    --rev "$CPR_REV" \
+    codex-proxy-plugin-cli \
+    --root "$ROOT_DIR/.tools"
+fi
+
+echo "==> [5/6] Building release binary for $TARGET"
+cargo "+$RUST_TOOLCHAIN" build --release $LOCK_FLAG --target "$TARGET" --manifest-path backend/Cargo.toml
+
+BIN_PATH="backend/target/$TARGET/release/$BIN_NAME"
+if command -v file >/dev/null 2>&1; then
+  file "$BIN_PATH"
+fi
+
+echo "==> [6/6] Packaging plugin archive"
+mkdir -p dist
+"$PLUGIN_CLI" package \
+  --manifest plugin.json \
+  --binary "$BIN_PATH" \
+  --target "$TARGET" \
+  --resource-map web=frontend/dist \
+  --output-dir dist
+
+echo "==> Done. Artifacts in dist/:"
+ls -lh dist/
+if ls dist/*.sha256 >/dev/null 2>&1; then
+  cat dist/*.sha256
+fi

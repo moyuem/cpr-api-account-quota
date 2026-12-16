@@ -1,0 +1,296 @@
+<script setup lang="ts">
+import type {
+  AccountQuotaStatus,
+  AccountQuotaView,
+  OverviewResponse,
+  UpdatePolicyPayload,
+} from './api/modules/quotas'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import {
+  fetchOverview,
+  resetAccountQuota,
+  syncAccountsUsage,
+  toggleAccountEnabled,
+  updateAccountPolicy,
+} from './api/modules/quotas'
+import AccountQuotaRow from './components/AccountQuotaRow.vue'
+import SummaryCards from './components/SummaryCards.vue'
+
+const loading = ref(true)
+const syncing = ref(false)
+const busyAccountId = ref<string | null>(null)
+const errorMessage = ref('')
+const noticeMessage = ref('')
+const overview = ref<OverviewResponse | null>(null)
+
+const search = ref('')
+const providerFilter = ref<'all' | 'openai' | 'xai' | 'antigravity'>('all')
+const statusFilter = ref<'all' | AccountQuotaStatus>('all')
+
+function syncThemeFromHost() {
+  const theme = window.codexProxyPlugin?.theme
+  if (theme === 'light' || theme === 'dark') {
+    document.documentElement.dataset.theme = theme
+    document.documentElement.style.colorScheme = theme
+  }
+}
+
+function handleThemeEvent(event: Event) {
+  const custom = event as CustomEvent<{ theme?: string }>
+  const next = custom.detail?.theme
+  if (next === 'light' || next === 'dark') {
+    document.documentElement.dataset.theme = next
+    document.documentElement.style.colorScheme = next
+  }
+}
+
+async function loadOverview() {
+  loading.value = true
+  errorMessage.value = ''
+  try {
+    overview.value = await fetchOverview()
+  }
+  catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '加载 API 账号额度失败'
+  }
+  finally {
+    loading.value = false
+  }
+}
+
+function replaceAccount(updated: AccountQuotaView) {
+  if (!overview.value)
+    return
+  const idx = overview.value.accounts.findIndex(item => item.accountId === updated.accountId)
+  if (idx >= 0) {
+    overview.value.accounts.splice(idx, 1, updated)
+  }
+}
+
+async function handleSavePolicy(payload: UpdatePolicyPayload) {
+  busyAccountId.value = payload.accountId
+  errorMessage.value = ''
+  noticeMessage.value = ''
+  try {
+    const updated = await updateAccountPolicy(payload)
+    replaceAccount(updated)
+    noticeMessage.value = `已保存账号 ${updated.name || updated.accountId} 的额度策略`
+    await loadOverview()
+  }
+  catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '保存额度策略失败'
+  }
+  finally {
+    busyAccountId.value = null
+  }
+}
+
+async function handleResetQuota(accountId: string, reenable: boolean) {
+  busyAccountId.value = accountId
+  errorMessage.value = ''
+  noticeMessage.value = ''
+  try {
+    const updated = await resetAccountQuota(accountId, reenable)
+    replaceAccount(updated)
+    noticeMessage.value = `已重置账号 ${updated.name || updated.accountId} 的本周期额度${reenable ? '并恢复启用' : ''}`
+    await loadOverview()
+  }
+  catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '重置额度失败'
+  }
+  finally {
+    busyAccountId.value = null
+  }
+}
+
+async function handleToggleEnabled(accountId: string, enabled: boolean) {
+  busyAccountId.value = accountId
+  errorMessage.value = ''
+  noticeMessage.value = ''
+  try {
+    const updated = await toggleAccountEnabled(accountId, enabled)
+    replaceAccount(updated)
+    noticeMessage.value = `账号 ${updated.name || updated.accountId} 已${enabled ? '启用' : '停用'}`
+    await loadOverview()
+  }
+  catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '切换账号状态失败'
+  }
+  finally {
+    busyAccountId.value = null
+  }
+}
+
+async function handleSyncAll() {
+  syncing.value = true
+  errorMessage.value = ''
+  noticeMessage.value = ''
+  try {
+    const report = await syncAccountsUsage()
+    noticeMessage.value = `对账完成：检查 ${report.checkedAccounts} 个 API 账号，补入 ${report.absorbedRecords} 条用量，周期重置 ${report.autoResetAccounts} 个，原生联动重置 ${report.nativeReenableResets} 个。`
+    await loadOverview()
+  }
+  catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '对账同步失败'
+  }
+  finally {
+    syncing.value = false
+  }
+}
+
+const filteredAccounts = computed(() => {
+  const list = overview.value?.accounts ?? []
+  const kw = search.value.trim().toLowerCase()
+  return list.filter((item) => {
+    if (providerFilter.value !== 'all' && item.providerId !== providerFilter.value)
+      return false
+    if (statusFilter.value !== 'all' && item.status !== statusFilter.value)
+      return false
+    if (kw.length > 0) {
+      const hay = `${item.name} ${item.accountId} ${item.email ?? ''}`.toLowerCase()
+      if (!hay.includes(kw))
+        return false
+    }
+    return true
+  })
+})
+
+const globalDefaultsText = computed(() => {
+  const cfg = overview.value?.config
+  if (!cfg)
+    return ''
+  const parts: string[] = []
+  if (cfg.defaultMaxCostUsd)
+    parts.push(`USD $${cfg.defaultMaxCostUsd}`)
+  if (cfg.defaultMaxTotalTokens)
+    parts.push(`Token ${new Intl.NumberFormat('zh-CN').format(cfg.defaultMaxTotalTokens)}`)
+  if (cfg.defaultMaxRequests)
+    parts.push(`请求 ${new Intl.NumberFormat('zh-CN').format(cfg.defaultMaxRequests)} 次`)
+  const limitText = parts.length > 0 ? parts.join(' / ') : '默认不限（按需单账号配置）'
+  return `默认周期：${cfg.defaultCycle} · 默认上限：${limitText} · 触顶自动停用：${cfg.autoDisableOnLimit ? '开' : '关'} · 原生启用联动重置：${cfg.autoResetOnNativeReenable ? '开' : '关'}`
+})
+
+onMounted(() => {
+  syncThemeFromHost()
+  window.addEventListener('codex-proxy-themechange', handleThemeEvent)
+  void loadOverview()
+})
+
+onUnmounted(() => {
+  window.removeEventListener('codex-proxy-themechange', handleThemeEvent)
+})
+</script>
+
+<template>
+  <main class="aq-page">
+    <div v-if="errorMessage" class="aq-banner aq-banner-error" role="alert">
+      <span>{{ errorMessage }}</span>
+      <button type="button" class="aq-btn aq-btn-sm" @click="errorMessage = ''">关闭</button>
+    </div>
+
+    <div v-if="noticeMessage" class="aq-banner aq-banner-success" role="status">
+      <span>{{ noticeMessage }}</span>
+      <button type="button" class="aq-btn aq-btn-sm" @click="noticeMessage = ''">关闭</button>
+    </div>
+
+    <div v-if="overview" class="aq-banner aq-banner-info">
+      <span>{{ globalDefaultsText }}</span>
+      <div class="toolbar-actions">
+        <button type="button" class="aq-btn aq-btn-sm" :disabled="syncing || loading" @click="handleSyncAll">
+          {{ syncing ? '对账中...' : '立即对账同步' }}
+        </button>
+        <button type="button" class="aq-btn aq-btn-sm aq-btn-primary" :disabled="loading" @click="loadOverview">
+          {{ loading ? '加载中...' : '刷新' }}
+        </button>
+      </div>
+    </div>
+
+    <SummaryCards v-if="overview" :summary="overview.summary" />
+
+    <section class="aq-card filter-bar" aria-label="筛选账号">
+      <input
+        v-model="search"
+        class="aq-input filter-search"
+        type="search"
+        placeholder="搜索 API 账号名称、ID 或邮箱"
+      />
+      <select v-model="providerFilter" class="aq-select filter-select" aria-label="按平台筛选">
+        <option value="all">全部平台</option>
+        <option value="openai">OpenAI</option>
+        <option value="xai">xAI</option>
+        <option value="antigravity">Antigravity</option>
+      </select>
+      <select v-model="statusFilter" class="aq-select filter-select" aria-label="按状态筛选">
+        <option value="all">全部状态</option>
+        <option value="exceeded">已触顶停止</option>
+        <option value="warning">接近上限</option>
+        <option value="normal">受限正常</option>
+        <option value="unlimited">未设上限</option>
+        <option value="exempt">已豁免</option>
+      </select>
+    </section>
+
+    <div v-if="loading && !overview" class="aq-card empty-state">
+      正在加载 API Key 账号列表与额度状态...
+    </div>
+
+    <div v-else-if="filteredAccounts.length === 0" class="aq-card empty-state">
+      <template v-if="(overview?.accounts.length ?? 0) === 0">
+        当前网关中尚未添加任何 API Key 类型账号（<code class="aq-mono">authentication_kind = "api_key"</code>）。
+      </template>
+      <template v-else>
+        没有匹配当前筛选条件的 API 账号。
+      </template>
+    </div>
+
+    <section v-else class="accounts-list" aria-label="API 账号额度列表">
+      <AccountQuotaRow
+        v-for="item in filteredAccounts"
+        :key="item.accountId"
+        :account="item"
+        :busy="busyAccountId === item.accountId"
+        :auto-reset-on-native-reenable="overview?.config.autoResetOnNativeReenable ?? true"
+        @save-policy="handleSavePolicy"
+        @reset-quota="handleResetQuota"
+        @toggle-enabled="handleToggleEnabled"
+      />
+    </section>
+  </main>
+</template>
+
+<style scoped>
+.toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.filter-search {
+  flex: 1 1 240px;
+}
+
+.filter-select {
+  width: 150px;
+  flex: 0 0 auto;
+}
+
+.accounts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.empty-state {
+  text-align: center;
+  padding: 32px 16px;
+  color: var(--aq-text-3);
+}
+</style>

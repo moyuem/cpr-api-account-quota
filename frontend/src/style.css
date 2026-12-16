@@ -1,0 +1,224 @@
+:root {
+  --aq-bg: var(--z-bg-page, transparent);
+  --aq-card: var(--z-bg-card, var(--z-surface, #ffffff));
+  --aq-subtle: var(--z-fill-quaternary, var(--z-bg-subtle, #f5f7fa));
+  --aq-hover: var(--z-fill-tertiary, #eef2f7);
+  --aq-border: var(--z-border, rgba(15, 23, 42, 0.12));
+  --aq-text: var(--z-text-primary, #0f172a);
+  --aq-text-2: var(--z-text-secondary, #475569);
+  --aq-text-3: var(--z-text-tertiary, #64748b);
+  --aq-primary: var(--z-primary, #2563eb);
+  --aq-primary-soft: rgba(37, 99, 235, 0.12);
+  --aq-success: var(--z-success, #16a34a);
+  --aq-success-soft: rgba(22, 163, 74, 0.12);
+  --aq-warning: var(--z-warning, #d97706);
+  --aq-warning-soft: rgba(217, 119, 6, 0.14);
+  --aq-danger: var(--z-error, #dc2626);
+  --aq-danger-soft: rgba(220, 38, 38, 0.12);
+  --aq-radius: 10px;
+  --aq-font: var(--z-font-family, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  --aq-mono: var(--z-font-family-code, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+}
+
+:root[data-theme='dark'] {
+  --aq-card: var(--z-bg-card, var(--z-surface, #161b22));
+  --aq-subtle: var(--z-fill-quaternary, var(--z-bg-subtle, #1f2630));
+  --aq-hover: var(--z-fill-tertiary, #28313e);
+  --aq-border: var(--z-border, rgba(248, 250, 252, 0.12));
+  --aq-text: var(--z-text-primary, #f1f5f9);
+  --aq-text-2: var(--z-text-secondary, #cbd5e1);
+  --aq-text-3: var(--z-text-tertiary, #94a3b8);
+  --aq-primary: var(--z-primary, #60a5fa);
+  --aq-primary-soft: rgba(96, 165, 250, 0.16);
+  --aq-success: var(--z-success, #4ade80);
+  --aq-success-soft: rgba(74, 222, 128, 0.14);
+  --aq-warning: var(--z-warning, #fbbf24);
+  --aq-warning-soft: rgba(251, 191, 36, 0.16);
+  --aq-danger: var(--z-error, #f87171);
+  --aq-danger-soft: rgba(248, 113, 113, 0.16);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--aq-bg);
+  color: var(--aq-text);
+  font-family: var(--aq-font);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  min-height: inherit;
+}
+
+.aq-page {
+  min-height: inherit;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 4px 2px 24px;
+}
+
+.aq-card {
+  background: var(--aq-card);
+  border: 1px solid var(--aq-border);
+  border-radius: var(--aq-radius);
+  padding: 16px;
+}
+
+.aq-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--aq-border);
+  background: var(--aq-card);
+  color: var(--aq-text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.aq-btn:hover:not(:disabled) {
+  background: var(--aq-hover);
+}
+
+.aq-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.aq-btn-primary {
+  background: var(--aq-primary);
+  border-color: var(--aq-primary);
+  color: #ffffff;
+}
+
+.aq-btn-primary:hover:not(:disabled) {
+  opacity: 0.9;
+  background: var(--aq-primary);
+}
+
+.aq-btn-warning {
+  background: var(--aq-warning-soft);
+  border-color: transparent;
+  color: var(--aq-warning);
+}
+
+.aq-btn-warning:hover:not(:disabled) {
+  border-color: var(--aq-warning);
+}
+
+.aq-btn-danger {
+  background: var(--aq-danger-soft);
+  border-color: transparent;
+  color: var(--aq-danger);
+}
+
+.aq-btn-danger:hover:not(:disabled) {
+  border-color: var(--aq-danger);
+}
+
+.aq-btn-sm {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.aq-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.aq-badge-neutral {
+  background: var(--aq-subtle);
+  color: var(--aq-text-2);
+}
+
+.aq-badge-primary {
+  background: var(--aq-primary-soft);
+  color: var(--aq-primary);
+}
+
+.aq-badge-success {
+  background: var(--aq-success-soft);
+  color: var(--aq-success);
+}
+
+.aq-badge-warning {
+  background: var(--aq-warning-soft);
+  color: var(--aq-warning);
+}
+
+.aq-badge-danger {
+  background: var(--aq-danger-soft);
+  color: var(--aq-danger);
+}
+
+.aq-input,
+.aq-select {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--aq-border);
+  background: var(--aq-card);
+  color: var(--aq-text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.aq-input:focus,
+.aq-select:focus {
+  outline: 2px solid var(--aq-primary-soft);
+  border-color: var(--aq-primary);
+}
+
+.aq-mono {
+  font-family: var(--aq-mono);
+}
+
+.aq-banner {
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.aq-banner-info {
+  background: var(--aq-primary-soft);
+  color: var(--aq-text);
+  border: 1px solid rgba(37, 99, 235, 0.25);
+}
+
+.aq-banner-error {
+  background: var(--aq-danger-soft);
+  color: var(--aq-danger);
+  border: 1px solid rgba(220, 38, 38, 0.25);
+}
+
+.aq-banner-success {
+  background: var(--aq-success-soft);
+  color: var(--aq-success);
+  border: 1px solid rgba(22, 163, 74, 0.25);
+}
