@@ -42,8 +42,12 @@ const NON_API_CACHE_TTL_MS: i64 = 300_000;
 
 #[derive(Debug, Clone)]
 enum AccountCacheEntry {
-    NonApi { checked_at_ms: i64 },
-    Api { record: Option<Box<AccountQuotaRecord>> },
+    NonApi {
+        checked_at_ms: i64,
+    },
+    Api {
+        record: Option<Box<AccountQuotaRecord>>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
