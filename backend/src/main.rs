@@ -1,6 +1,4 @@
-use cpr_api_account_quota::{
-    PLUGIN_ID, config::PluginConfig, manifest, plugin_with_config,
-};
+use cpr_api_account_quota::{PLUGIN_ID, config::PluginConfig, manifest, plugin_with_config};
 use gateway_plugin_sdk::{
     CallBudgets, Stage,
     client::{PluginSession, SessionConfig, SessionError},

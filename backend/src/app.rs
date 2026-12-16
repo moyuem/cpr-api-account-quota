@@ -1,13 +1,11 @@
 use std::sync::Arc;
 
-use gateway_plugin_sdk::client::{AuthorError, ComposedPlugin, Empty, PluginBuilder, TypedReply, methods};
+use gateway_plugin_sdk::client::{
+    AuthorError, ComposedPlugin, Empty, PluginBuilder, TypedReply, methods,
+};
 
 use crate::{
-    cli,
-    config::PluginConfig,
-    management,
-    manifest::AUTHOR_MANIFEST_BYTES,
-    service::QuotaEngine,
+    cli, config::PluginConfig, management, manifest::AUTHOR_MANIFEST_BYTES, service::QuotaEngine,
 };
 
 pub fn plugin_with_config(config: PluginConfig) -> Result<ComposedPlugin, AuthorError> {

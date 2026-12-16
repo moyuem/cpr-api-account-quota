@@ -153,7 +153,10 @@ pub async fn handle(
         "set-limit" => run_set_limit(engine, &host, &request.arguments).await,
         "reset" => run_reset(engine, &host, &request.arguments).await,
         "sync" => run_sync(engine, &host, &request.arguments).await,
-        other => fail(2, format!("未知命令：{other}\n可用命令：list, set-limit, reset, sync\n")),
+        other => fail(
+            2,
+            format!("未知命令：{other}\n可用命令：list, set-limit, reset, sync\n"),
+        ),
     };
     Ok(TypedReply::new(output))
 }

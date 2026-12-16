@@ -127,23 +127,32 @@ pub async fn handle(
                 Err(fault) => fault_reply(&fault),
             }
         }
-        ("POST", "api/accounts/policy") => match serde_json::from_slice::<UpdatePolicyInput>(&payload) {
-            Ok(body) => match engine.update_policy(&host, body).await {
-                Ok(account) => json_reply(200, &json!({ "account": account })),
-                Err(fault) => fault_reply(&fault),
-            },
-            Err(_) => json_reply(400, &json!({ "error": "请求参数格式无效" })),
-        },
-        ("POST", "api/accounts/reset") => match serde_json::from_slice::<ResetAccountBody>(&payload) {
-            Ok(body) => match engine
-                .reset_account(&host, &body.account_id, ResetReason::ManualPlugin, body.reenable)
-                .await
-            {
-                Ok(account) => json_reply(200, &json!({ "account": account })),
-                Err(fault) => fault_reply(&fault),
-            },
-            Err(_) => json_reply(400, &json!({ "error": "重置请求参数无效" })),
-        },
+        ("POST", "api/accounts/policy") => {
+            match serde_json::from_slice::<UpdatePolicyInput>(&payload) {
+                Ok(body) => match engine.update_policy(&host, body).await {
+                    Ok(account) => json_reply(200, &json!({ "account": account })),
+                    Err(fault) => fault_reply(&fault),
+                },
+                Err(_) => json_reply(400, &json!({ "error": "请求参数格式无效" })),
+            }
+        }
+        ("POST", "api/accounts/reset") => {
+            match serde_json::from_slice::<ResetAccountBody>(&payload) {
+                Ok(body) => match engine
+                    .reset_account(
+                        &host,
+                        &body.account_id,
+                        ResetReason::ManualPlugin,
+                        body.reenable,
+                    )
+                    .await
+                {
+                    Ok(account) => json_reply(200, &json!({ "account": account })),
+                    Err(fault) => fault_reply(&fault),
+                },
+                Err(_) => json_reply(400, &json!({ "error": "重置请求参数无效" })),
+            }
+        }
         ("POST", "api/accounts/sync") => {
             let body: SyncAccountsBody = if payload.is_empty() {
                 SyncAccountsBody::default()
@@ -161,16 +170,18 @@ pub async fn handle(
                 Err(fault) => fault_reply(&fault),
             }
         }
-        ("POST", "api/accounts/toggle") => match serde_json::from_slice::<ToggleAccountBody>(&payload) {
-            Ok(body) => match engine
-                .toggle_account_enabled(&host, &body.account_id, body.enabled)
-                .await
-            {
-                Ok(account) => json_reply(200, &json!({ "account": account })),
-                Err(fault) => fault_reply(&fault),
-            },
-            Err(_) => json_reply(400, &json!({ "error": "启停请求参数无效" })),
-        },
+        ("POST", "api/accounts/toggle") => {
+            match serde_json::from_slice::<ToggleAccountBody>(&payload) {
+                Ok(body) => match engine
+                    .toggle_account_enabled(&host, &body.account_id, body.enabled)
+                    .await
+                {
+                    Ok(account) => json_reply(200, &json!({ "account": account })),
+                    Err(fault) => fault_reply(&fault),
+                },
+                Err(_) => json_reply(400, &json!({ "error": "启停请求参数无效" })),
+            }
+        }
         _ => json_reply(404, &json!({ "error": "未找到管理路由" })),
     }
 }

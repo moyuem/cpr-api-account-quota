@@ -271,8 +271,10 @@ impl AccountQuotaRecord {
         let policy = self.effective_policy(config);
         let cycle_key = match policy.cycle {
             CycleMode::Manual => format!("manual:{now_ms}"),
-            other => current_cycle_window(other, now_ms, config.timezone_offset_minutes, now_ms)
-                .cycle_key,
+            other => {
+                current_cycle_window(other, now_ms, config.timezone_offset_minutes, now_ms)
+                    .cycle_key
+            }
         };
         let window = CycleWindow {
             cycle_key,
@@ -282,12 +284,7 @@ impl AccountQuotaRecord {
         self.reset_cycle_with_window(window, reason, now_ms);
     }
 
-    fn reset_cycle_with_window(
-        &mut self,
-        window: CycleWindow,
-        reason: ResetReason,
-        now_ms: i64,
-    ) {
+    fn reset_cycle_with_window(&mut self, window: CycleWindow, reason: ResetReason, now_ms: i64) {
         self.cycle_started_at_ms = window.start_ms;
         self.cycle_key = window.cycle_key;
         self.last_reset_at_ms = now_ms;
@@ -333,9 +330,7 @@ impl AccountQuotaRecord {
             output_tokens: self
                 .durable_output_tokens
                 .saturating_add(self.overflow_output_tokens),
-            requests: self
-                .durable_requests
-                .saturating_add(self.overflow_requests),
+            requests: self.durable_requests.saturating_add(self.overflow_requests),
             unknown_cost_requests: self
                 .durable_unknown_cost_requests
                 .saturating_add(self.overflow_unknown_cost_requests),
@@ -363,7 +358,10 @@ impl AccountQuotaRecord {
         if event.completed_at_ms < self.cycle_started_at_ms {
             return false;
         }
-        if self.recent_absorbed_ids.iter().any(|id| id == &event.request_id)
+        if self
+            .recent_absorbed_ids
+            .iter()
+            .any(|id| id == &event.request_id)
             || self
                 .reconciled_ids_at_watermark
                 .iter()
@@ -482,19 +480,16 @@ impl AccountQuotaRecord {
                 .take(MAX_WATERMARK_IDS)
                 .collect();
         } else if new_watermark_ms == self.reconciled_until_ms {
-            let mut merged: BTreeSet<String> = self
-                .reconciled_ids_at_watermark
-                .iter()
-                .cloned()
-                .collect();
+            let mut merged: BTreeSet<String> =
+                self.reconciled_ids_at_watermark.iter().cloned().collect();
             for id in ids_at_watermark {
                 merged.insert(id);
             }
-            self.reconciled_ids_at_watermark =
-                merged.into_iter().take(MAX_WATERMARK_IDS).collect();
+            self.reconciled_ids_at_watermark = merged.into_iter().take(MAX_WATERMARK_IDS).collect();
         }
         // 当水位已经推进超过 overflow 覆盖的最大完成时间，清除临时 overflow（已全部并入 durable）
-        if self.overflow_requests > 0 && self.reconciled_until_ms > self.overflow_max_completed_at_ms
+        if self.overflow_requests > 0
+            && self.reconciled_until_ms > self.overflow_max_completed_at_ms
         {
             self.clear_overflow();
         }

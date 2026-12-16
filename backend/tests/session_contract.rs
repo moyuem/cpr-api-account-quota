@@ -23,9 +23,7 @@ use gateway_plugin_sdk::{
             AccountScheduleRole,
         },
         registration::Registration,
-        services::usage::{
-            RECORDS_SCAN, UsageReadBatch, UsageReadObservation, UsageReadOpened,
-        },
+        services::usage::{RECORDS_SCAN, UsageReadBatch, UsageReadObservation, UsageReadOpened},
     },
     client::{PluginSession, SessionConfig, read_frame, write_frame},
 };
@@ -53,9 +51,10 @@ impl MockHost {
         let plugin = plugin_with_config(config).expect("plugin must compose");
 
         let plugin_task = tokio::spawn(async move {
-            let session = PluginSession::accept(plugin_read, plugin_write, SessionConfig::default())
-                .await
-                .expect("accept handshake");
+            let session =
+                PluginSession::accept(plugin_read, plugin_write, SessionConfig::default())
+                    .await
+                    .expect("accept handshake");
             let _ = session.run(plugin).await;
         });
 
@@ -147,10 +146,16 @@ impl MockHost {
         loop {
             let incoming = read_frame(&mut self.reader).await.unwrap();
             match incoming.message {
-                Message::Result { id: reply_id, result } if reply_id == id => {
+                Message::Result {
+                    id: reply_id,
+                    result,
+                } if reply_id == id => {
                     return (result, incoming.payload);
                 }
-                Message::Error { id: reply_id, error } if reply_id == id => {
+                Message::Error {
+                    id: reply_id,
+                    error,
+                } if reply_id == id => {
                     panic!("unexpected plugin error for {method}: {error:?}");
                 }
                 Message::Callback {
@@ -168,13 +173,7 @@ impl MockHost {
         }
     }
 
-    async fn handle_callback(
-        &mut self,
-        cb_id: u64,
-        method: &str,
-        params: Value,
-        payload: Vec<u8>,
-    ) {
+    async fn handle_callback(&mut self, cb_id: u64, method: &str, params: Value, payload: Vec<u8>) {
         let reply = match method {
             host::STATE_GET => {
                 let req: StateGetRequest = serde_json::from_value(params).unwrap();
@@ -334,10 +333,13 @@ fn author_manifest_and_default_config_are_valid() {
     assert_eq!(parsed.state[0].namespace, "account_quotas");
 
     // 验证配置 schema 的默认值都能被 PluginConfig 正常解析
-    let raw: Value = serde_json::from_slice(cpr_api_account_quota::manifest::AUTHOR_MANIFEST_BYTES)
-        .unwrap();
+    let raw: Value =
+        serde_json::from_slice(cpr_api_account_quota::manifest::AUTHOR_MANIFEST_BYTES).unwrap();
     let mut defaults = serde_json::Map::new();
-    for (key, prop) in raw["configurationSchema"]["properties"].as_object().unwrap() {
+    for (key, prop) in raw["configurationSchema"]["properties"]
+        .as_object()
+        .unwrap()
+    {
         if let Some(def) = prop.get("default") {
             defaults.insert(key.clone(), def.clone());
         }
@@ -356,20 +358,35 @@ async fn end_to_end_quota_limit_auto_disable_and_reset_flows() {
 
     // 1. 注册检查
     let (reg_res, _) = host
-        .call("plugin.register", Stage::Registration, json!({}), Vec::new())
+        .call(
+            "plugin.register",
+            Stage::Registration,
+            json!({}),
+            Vec::new(),
+        )
         .await;
     let reg: Registration = serde_json::from_value(reg_res).unwrap();
     assert_eq!(reg.contributes, manifest().unwrap().contributes);
 
     let (_, mgmt_reg_bytes) = host
-        .call("management.register", Stage::Registration, json!({}), Vec::new())
+        .call(
+            "management.register",
+            Stage::Registration,
+            json!({}),
+            Vec::new(),
+        )
         .await;
     let mgmt_reg: ManagementRegistration = serde_json::from_slice(&mgmt_reg_bytes).unwrap();
     assert_eq!(mgmt_reg.pages.len(), 1);
     assert_eq!(mgmt_reg.routes.len(), 5);
 
     let (_, cli_reg_bytes) = host
-        .call("command_line.register", Stage::Registration, json!({}), Vec::new())
+        .call(
+            "command_line.register",
+            Stage::Registration,
+            json!({}),
+            Vec::new(),
+        )
         .await;
     let cli_reg: CommandRegistration = serde_json::from_slice(&cli_reg_bytes).unwrap();
     assert_eq!(cli_reg.commands.len(), 4);
@@ -560,7 +577,12 @@ async fn end_to_end_quota_limit_auto_disable_and_reset_flows() {
     host.accounts.get_mut("acct_api_1").unwrap().enabled = true;
 
     let _ = host
-        .call("plugin.reconcile", Stage::Maintenance, json!({}), Vec::new())
+        .call(
+            "plugin.reconcile",
+            Stage::Maintenance,
+            json!({}),
+            Vec::new(),
+        )
         .await;
 
     let (ov_res, ov_body) = host

@@ -123,9 +123,10 @@ pub async fn get_runtime_account(
     .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "failed to encode auth.get_runtime"))?;
     match host.call(host::AUTH_GET_RUNTIME, json!({}), payload).await {
         Ok(reply) => {
-            let account: AuthRuntimeAccount = serde_json::from_slice(&reply.payload).map_err(|_| {
-                PluginFault::new(ErrorCode::InvalidInput, "invalid auth.get_runtime payload")
-            })?;
+            let account: AuthRuntimeAccount =
+                serde_json::from_slice(&reply.payload).map_err(|_| {
+                    PluginFault::new(ErrorCode::InvalidInput, "invalid auth.get_runtime payload")
+                })?;
             Ok(Some(account))
         }
         Err(SessionError::Remote(fault)) if fault.code == ErrorCode::Rejected => Ok(None),
@@ -143,7 +144,12 @@ pub async fn set_account_enabled(
         "accountIds": [account_id],
         "enabled": enabled,
     }))
-    .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "failed to encode batch-update body"))?;
+    .map_err(|_| {
+        PluginFault::new(
+            ErrorCode::InvalidInput,
+            "failed to encode batch-update body",
+        )
+    })?;
 
     let mut response = host
         .dispatch_http(HttpRequest {

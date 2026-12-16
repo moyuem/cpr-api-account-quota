@@ -42,12 +42,8 @@ const NON_API_CACHE_TTL_MS: i64 = 300_000;
 
 #[derive(Debug, Clone)]
 enum AccountCacheEntry {
-    NonApi {
-        checked_at_ms: i64,
-    },
-    Api {
-        record: Option<AccountQuotaRecord>,
-    },
+    NonApi { checked_at_ms: i64 },
+    Api { record: Option<AccountQuotaRecord> },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -204,11 +200,9 @@ impl QuotaEngine {
             // 2. 感知原生「账号管理 -> 启用 / 重置状态」：被插件停用的账号重新出现在调度候选中
             if record.auto_disabled_by_plugin
                 && self.config.auto_reset_on_native_reenable
-                && record
-                    .auto_disabled_at_ms
-                    .is_none_or(|disabled_at| {
-                        now_ms.saturating_sub(disabled_at) >= NATIVE_REENABLE_GRACE_MS
-                    })
+                && record.auto_disabled_at_ms.is_none_or(|disabled_at| {
+                    now_ms.saturating_sub(disabled_at) >= NATIVE_REENABLE_GRACE_MS
+                })
                 && let Ok(Some(runtime)) = get_runtime_account(host, &candidate.account_id).await
                 && runtime.enabled
                 && self
@@ -257,11 +251,7 @@ impl QuotaEngine {
     }
 
     /// 观察者入口：实时累计 API 账号用量；触顶立即写态并触发双保险原生账号停用
-    pub async fn handle_observe(
-        &self,
-        host: &HostClient,
-        event: Event,
-    ) -> Result<(), PluginFault> {
+    pub async fn handle_observe(&self, host: &HostClient, event: Event) -> Result<(), PluginFault> {
         let Event::RequestCompleted(done) = event else {
             return Ok(());
         };
@@ -284,7 +274,8 @@ impl QuotaEngine {
         let record = self
             .cas_update_record(host, account_id, now_ms, |rec| {
                 rec.rollover_if_needed(&self.config, now_ms);
-                let changed = rec.record_observer_event(pending_event.clone(), &self.config, now_ms);
+                let changed =
+                    rec.record_observer_event(pending_event.clone(), &self.config, now_ms);
                 Ok(changed)
             })
             .await?;
@@ -335,7 +326,8 @@ impl QuotaEngine {
             let mut record = match state_row {
                 Some(ref raw) => {
                     let parsed = parse_state_record(raw)?;
-                    self.update_cache_api(account_id, Some(parsed.clone())).await;
+                    self.update_cache_api(account_id, Some(parsed.clone()))
+                        .await;
                     parsed
                 }
                 None => {
@@ -421,16 +413,22 @@ impl QuotaEngine {
             }
 
             // 3. 对账权威用量账本（跟进 running 列表 + 增量扫描新完成记录）
-            let absorbed = self.reconcile_usage_for_account(host, account_id, now_ms).await?;
+            let absorbed = self
+                .reconcile_usage_for_account(host, account_id, now_ms)
+                .await?;
             report.absorbed_records += absorbed;
 
             // 4. 补发原生停用（防止此前 observer 停用失败或通过后台对账新触顶）
-            if let Some(latest) = self.load_api_record_cached(host, account_id, now_ms).await?
+            if let Some(latest) = self
+                .load_api_record_cached(host, account_id, now_ms)
+                .await?
                 && latest.exceeded
                 && self.config.auto_disable_on_limit
                 && account.enabled
                 && !latest.auto_disabled_by_plugin
-                && self.enforce_auto_disable_if_needed(host, &latest, now_ms).await
+                && self
+                    .enforce_auto_disable_if_needed(host, &latest, now_ms)
+                    .await
             {
                 report.auto_disabled_accounts += 1;
             }
@@ -472,7 +470,11 @@ impl QuotaEngine {
                 }
                 None => {
                     self.update_cache_api(&account.account_id, None).await;
-                    AccountQuotaRecord::new_initial(account.account_id.clone(), &self.config, now_ms)
+                    AccountQuotaRecord::new_initial(
+                        account.account_id.clone(),
+                        &self.config,
+                        now_ms,
+                    )
                 }
             };
 
@@ -547,16 +549,17 @@ impl QuotaEngine {
         input: UpdatePolicyInput,
     ) -> Result<AccountQuotaView, PluginFault> {
         let now_ms = now_utc_ms();
-        let account = self
-            .require_api_account(host, &input.account_id)
-            .await?;
+        let account = self.require_api_account(host, &input.account_id).await?;
 
         let custom_policy = match input.policy_mode {
             PolicyMode::Custom => {
                 let max_cost_usd = match input.max_cost_usd.as_deref() {
                     Some(raw) if !raw.trim().is_empty() => {
                         let parsed = UsdNano::parse_decimal(raw).map_err(|e| {
-                            PluginFault::new(ErrorCode::InvalidInput, format!("invalid maxCostUsd: {e}"))
+                            PluginFault::new(
+                                ErrorCode::InvalidInput,
+                                format!("invalid maxCostUsd: {e}"),
+                            )
                         })?;
                         (!parsed.is_zero()).then_some(parsed)
                     }
@@ -605,7 +608,10 @@ impl QuotaEngine {
 
         let mut effective_account = account;
         if record.exceeded && self.config.auto_disable_on_limit && effective_account.enabled {
-            if self.enforce_auto_disable_if_needed(host, &record, now_ms).await {
+            if self
+                .enforce_auto_disable_if_needed(host, &record, now_ms)
+                .await
+            {
                 effective_account.enabled = false;
                 if let Some(latest) = self
                     .load_api_record_cached(host, &effective_account.account_id, now_ms)
@@ -658,7 +664,13 @@ impl QuotaEngine {
         let now_ms = now_utc_ms();
         let mut account = self.require_api_account(host, account_id).await?;
         let record = self
-            .reset_account_internal(host, account_id, reason, reenable && !account.enabled, now_ms)
+            .reset_account_internal(
+                host,
+                account_id,
+                reason,
+                reenable && !account.enabled,
+                now_ms,
+            )
             .await?;
         if reenable && !account.enabled {
             account.enabled = true;
@@ -775,7 +787,10 @@ impl QuotaEngine {
         account_id: &str,
         now_ms: i64,
     ) -> Result<usize, PluginFault> {
-        let Some(snapshot) = self.load_api_record_cached(host, account_id, now_ms).await? else {
+        let Some(snapshot) = self
+            .load_api_record_cached(host, account_id, now_ms)
+            .await?
+        else {
             return Ok(0);
         };
 
@@ -793,7 +808,9 @@ impl QuotaEngine {
         }
 
         // 2. 扫描 [reconciled_until_ms, now_ms) 的新增记录
-        let scan_start = snapshot.reconciled_until_ms.max(snapshot.cycle_started_at_ms);
+        let scan_start = snapshot
+            .reconciled_until_ms
+            .max(snapshot.cycle_started_at_ms);
         let facts = scan_account_usage(host, account_id, scan_start, now_ms).await?;
 
         let safe_watermark_ceiling = now_ms.saturating_sub(WATERMARK_SAFETY_LAG_MS);
@@ -847,8 +864,14 @@ impl QuotaEngine {
                 rec.add_tracked_running(running_id.clone());
             }
             for (req_id, data) in &terminal_rows {
-                if let Some((completed_at, cost_usd, total_tokens, input_tokens, output_tokens, unknown_cost)) =
-                    extract_record_data_usage(data, &self.config)
+                if let Some((
+                    completed_at,
+                    cost_usd,
+                    total_tokens,
+                    input_tokens,
+                    output_tokens,
+                    unknown_cost,
+                )) = extract_record_data_usage(data, &self.config)
                     && rec.absorb_authoritative_record(
                         req_id,
                         completed_at,
@@ -1006,7 +1029,8 @@ impl QuotaEngine {
             };
             let dirty = mutate(&mut record)?;
             if !dirty {
-                self.update_cache_api(account_id, Some(record.clone())).await;
+                self.update_cache_api(account_id, Some(record.clone()))
+                    .await;
                 return Ok(record);
             }
             let encoded = serde_json::to_value(&record).map_err(|_| {
@@ -1014,7 +1038,8 @@ impl QuotaEngine {
             })?;
             match state_put(host, account_id, encoded, expected_version).await {
                 Ok(_new_version) => {
-                    self.update_cache_api(account_id, Some(record.clone())).await;
+                    self.update_cache_api(account_id, Some(record.clone()))
+                        .await;
                     return Ok(record);
                 }
                 Err(fault) if fault.code == ErrorCode::Conflict => continue,
@@ -1082,7 +1107,9 @@ impl QuotaEngine {
     }
 }
 
-fn parse_state_record(raw: &gateway_plugin_sdk::call::host::StateRecord) -> Result<AccountQuotaRecord, PluginFault> {
+fn parse_state_record(
+    raw: &gateway_plugin_sdk::call::host::StateRecord,
+) -> Result<AccountQuotaRecord, PluginFault> {
     serde_json::from_value(raw.value.clone())
         .map_err(|_| PluginFault::new(ErrorCode::Fault, "corrupted account quota state record"))
 }
@@ -1099,10 +1126,11 @@ fn extract_observer_usage(
         .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
 
     let (known_amount, currency) = match done.usage.cost.as_ref() {
-        Some(cost) if cost.status == RequestCostStatus::Known => cost
-            .total
-            .as_ref()
-            .map_or((None, None), |m| (Some(m.amount.as_str()), Some(m.currency.as_str()))),
+        Some(cost) if cost.status == RequestCostStatus::Known => {
+            cost.total.as_ref().map_or((None, None), |m| {
+                (Some(m.amount.as_str()), Some(m.currency.as_str()))
+            })
+        }
         _ => (None, None),
     };
     let (cost_usd, unknown_cost) = resolve_cost_usd(known_amount, currency, total_tokens, config);

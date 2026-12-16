@@ -150,18 +150,27 @@ mod tests {
     #[test]
     fn parse_and_format_exact_decimals() {
         assert_eq!(UsdNano::parse_decimal("0").unwrap(), UsdNano::ZERO);
-        assert_eq!(UsdNano::parse_decimal("10").unwrap().to_decimal_string(), "10");
         assert_eq!(
-            UsdNano::parse_decimal("12.3400").unwrap().to_decimal_string(),
+            UsdNano::parse_decimal("10").unwrap().to_decimal_string(),
+            "10"
+        );
+        assert_eq!(
+            UsdNano::parse_decimal("12.3400")
+                .unwrap()
+                .to_decimal_string(),
             "12.34"
         );
         assert_eq!(
-            UsdNano::parse_decimal("0.000123456").unwrap().to_decimal_string(),
+            UsdNano::parse_decimal("0.000123456")
+                .unwrap()
+                .to_decimal_string(),
             "0.000123456"
         );
         // 超过 9 位小数四舍五入
         assert_eq!(
-            UsdNano::parse_decimal("0.0000000016").unwrap().to_decimal_string(),
+            UsdNano::parse_decimal("0.0000000016")
+                .unwrap()
+                .to_decimal_string(),
             "0.000000002"
         );
         assert!(UsdNano::parse_decimal("-1").is_err());

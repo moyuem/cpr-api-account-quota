@@ -122,7 +122,8 @@ impl PluginConfig {
             default_max_cost_usd,
             default_max_total_tokens: (raw.default_max_total_tokens > 0)
                 .then_some(raw.default_max_total_tokens),
-            default_max_requests: (raw.default_max_requests > 0).then_some(raw.default_max_requests),
+            default_max_requests: (raw.default_max_requests > 0)
+                .then_some(raw.default_max_requests),
             unknown_cost_mode: raw.unknown_cost_mode,
             fallback_usd_per_1m_tokens,
         })
