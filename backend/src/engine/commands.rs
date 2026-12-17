@@ -113,9 +113,7 @@ impl UpdatePolicyInput {
             None => None,
         };
 
-        let auto_upstream_limit = probe
-            .as_ref()
-            .is_some_and(|p| p.auto_adjust_limit_by_ratio);
+        let auto_upstream_limit = probe.as_ref().is_some_and(|p| p.auto_adjust_limit_by_ratio);
         let custom = match self.policy_mode {
             PolicyMode::Custom => {
                 // 开启上游自动限额时禁用手填金额上限

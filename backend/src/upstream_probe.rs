@@ -439,8 +439,9 @@ fn apply_openai_billing_subscription(limit: AmountNano, out: &mut ProbeOutcome) 
         out.unlimited_quota = Some(true);
         out.total_granted = None;
         out.remaining_balance = None;
-        out.message =
-            Some("上游令牌为无限额度（账单上限为 100000000 哨兵值），不施加自动金额上限".to_owned());
+        out.message = Some(
+            "上游令牌为无限额度（账单上限为 100000000 哨兵值），不施加自动金额上限".to_owned(),
+        );
     } else {
         out.unlimited_quota = Some(false);
         out.total_granted = Some(limit);
