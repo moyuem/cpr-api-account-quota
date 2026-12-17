@@ -639,7 +639,10 @@ fn v0_1_0_configuration_upgrades_cleanly_under_current_schema() {
     let parsed = PluginConfig::from_handshake_value(&merged)
         .expect("upgraded v0.1.0 configuration must parse in handshake");
     assert!(parsed.auto_reset_on_native_reenable);
-    assert_eq!(parsed.fallback_amount_per_1m_tokens.to_decimal_string(), "1.5");
+    assert_eq!(
+        parsed.fallback_amount_per_1m_tokens.to_decimal_string(),
+        "1.5"
+    );
 
     let invalid = json!({ "stopPercent": 10 });
     assert!(!validator.is_valid(&invalid));

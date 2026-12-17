@@ -58,9 +58,15 @@ struct RawPluginConfig {
     stop_percent: u8,
     timezone_offset_minutes: i32,
     unknown_cost_mode: UnknownCostMode,
-    #[serde(rename = "fallbackAmountPer1MTokens", deserialize_with = "opt_amount_or_empty")]
+    #[serde(
+        rename = "fallbackAmountPer1MTokens",
+        deserialize_with = "opt_amount_or_empty"
+    )]
     fallback_amount_per_1m_tokens: Option<AmountNano>,
-    #[serde(rename = "fallbackUsdPer1MTokens", deserialize_with = "opt_amount_or_empty")]
+    #[serde(
+        rename = "fallbackUsdPer1MTokens",
+        deserialize_with = "opt_amount_or_empty"
+    )]
     legacy_fallback_usd_per_1m_tokens: Option<AmountNano>,
     upstream_probe_interval_minutes: u32,
 }
@@ -203,6 +209,9 @@ mod tests {
             "fallbackAmountPer1MTokens": "2.25"
         });
         let cfg = PluginConfig::from_handshake_value(&overridden).unwrap();
-        assert_eq!(cfg.fallback_amount_per_1m_tokens.to_decimal_string(), "2.25");
+        assert_eq!(
+            cfg.fallback_amount_per_1m_tokens.to_decimal_string(),
+            "2.25"
+        );
     }
 }
