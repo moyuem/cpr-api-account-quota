@@ -598,6 +598,53 @@ fn author_manifest_and_default_config_are_single_sourced() {
     assert!(!from_schema.auto_reset_on_native_reenable);
 }
 
+#[test]
+fn v0_1_0_configuration_upgrades_cleanly_under_current_schema() {
+    let raw: Value =
+        serde_json::from_slice(cpr_api_account_quota::manifest::AUTHOR_MANIFEST_BYTES).unwrap();
+    let validator = jsonschema::validator_for(&raw["configurationSchema"])
+        .expect("configuration schema must compile");
+
+    let mut merged = json!({
+        "autoDisableOnLimit": true,
+        "autoResetOnNativeReenable": true,
+        "enforceOnPinnedSession": true,
+        "warningPercent": 80,
+        "stopPercent": 100,
+        "timezoneOffsetMinutes": 480,
+        "defaultCycle": "manual",
+        "defaultMaxCostUsd": "",
+        "defaultMaxTotalTokens": 0,
+        "defaultMaxRequests": 0,
+        "unknownCostMode": "fallback_per_1m_tokens",
+        "fallbackUsdPer1MTokens": "1.5"
+    });
+    let obj = merged.as_object_mut().unwrap();
+    for (key, prop) in raw["configurationSchema"]["properties"]
+        .as_object()
+        .unwrap()
+    {
+        let default = prop["default"].clone();
+        obj.entry(key.clone()).or_insert(default);
+    }
+
+    let errors: Vec<String> = validator
+        .iter_errors(&merged)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "upgraded v0.1.0 configuration must pass configurationSchema: {errors:?}"
+    );
+    let parsed = PluginConfig::from_handshake_value(&merged)
+        .expect("upgraded v0.1.0 configuration must parse in handshake");
+    assert!(parsed.auto_reset_on_native_reenable);
+    assert_eq!(parsed.fallback_amount_per_1m_tokens.to_decimal_string(), "1.5");
+
+    let invalid = json!({ "stopPercent": 10 });
+    assert!(!validator.is_valid(&invalid));
+}
+
 #[tokio::test]
 async fn end_to_end_quota_lifecycle() {
     let (mut host, task) = MockHost::start(PluginConfig::default()).await;

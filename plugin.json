@@ -3,7 +3,7 @@
   "publisher": "cpr-community",
   "name": "api-account-quota",
   "displayName": "API 账号额度限制",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "为 API Key 账号提供金额、Token 与请求数多维额度上限，支持自定义首周期、触顶自动停用、原生菜单联动重置，以及上游余额与倍率自动探测",
   "license": "Apache-2.0",
   "author": "cpr-community",
@@ -98,7 +98,7 @@
         "description": "开启上游余额或倍率自动探测的账号默认每隔多少分钟查询一次，默认 15 分钟（范围 5-1440）"
       }
     },
-    "additionalProperties": false
+    "additionalProperties": true
   },
   "secretFields": [],
   "resources": {

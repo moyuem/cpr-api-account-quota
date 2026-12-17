@@ -1,6 +1,6 @@
 {
   "name": "cpr-api-account-quota-web",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.6.0",
