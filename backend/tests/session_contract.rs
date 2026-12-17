@@ -582,6 +582,8 @@ fn author_manifest_and_default_config_are_single_sourced() {
     assert_eq!(namespaces, vec![POLICY_NS, LEDGER_NS, "quota_probes"]);
     assert_eq!(parsed.state[0].schema_version, 3);
     assert_eq!(parsed.state[0].migrates_from, vec![1, 2]);
+    assert_eq!(parsed.state[2].schema_version, 2);
+    assert_eq!(parsed.state[2].migrates_from, vec![1]);
 
     let raw: Value =
         serde_json::from_slice(cpr_api_account_quota::manifest::AUTHOR_MANIFEST_BYTES).unwrap();
@@ -1107,6 +1109,86 @@ async fn state_migrate_v2_to_v3_via_session() {
             assert_state_matches_schema(POLICY_NS, value);
         }
         _ => panic!("expected a Replace migration change"),
+    }
+
+    // 同步验证 quota_probes v1 -> v2（v0.1.1 / v0.1.2 升级至 v0.1.3）
+    let probe_req = StateMigrationRequest {
+        namespace: "quota_probes".into(),
+        from_schema_version: 1,
+        to_schema_version: 2,
+        records: vec![
+            StateMigrationRecord {
+                key: "acct_norm".into(),
+                version: 1,
+                value: json!({
+                    "schema": 1,
+                    "accountId": "acct_norm",
+                    "snapshot": {
+                        "probedAtMs": 1_700_000_000_000_i64,
+                        "status": "ok",
+                        "detectedVendor": "newapi",
+                        "remainingBalance": "10",
+                        "totalGranted": "20",
+                        "totalUsed": "10",
+                        "unlimitedQuota": false,
+                        "detectedGroup": "vip",
+                        "detectedRatio": "0.5",
+                        "ratioSource": "newapi:group_ratio[vip]",
+                        "message": null
+                    },
+                    "lastGoodRatio": "0.5",
+                    "lastGoodRatioSource": "newapi:group_ratio[vip]",
+                    "lastGoodRatioAtMs": 1_700_000_000_000_i64
+                }),
+            },
+            StateMigrationRecord {
+                key: "acct_sentinel".into(),
+                version: 1,
+                value: json!({
+                    "schema": 1,
+                    "accountId": "acct_sentinel",
+                    "snapshot": {
+                        "probedAtMs": 1_700_000_000_000_i64,
+                        "status": "ok",
+                        "detectedVendor": "openai_compat",
+                        "remainingBalance": "99999999.96524",
+                        "totalGranted": "100000000",
+                        "totalUsed": "0.03476",
+                        "unlimitedQuota": null,
+                        "detectedGroup": null,
+                        "detectedRatio": null,
+                        "ratioSource": null,
+                        "message": null
+                    },
+                    "lastGoodRatio": null,
+                    "lastGoodRatioSource": null,
+                    "lastGoodRatioAtMs": null
+                }),
+            },
+        ],
+    };
+    let (_, probe_bytes) = host
+        .call(
+            "plugin.state.migrate",
+            Stage::Configuration,
+            json!({}),
+            serde_json::to_vec(&probe_req).unwrap(),
+        )
+        .await;
+    let probe_res: StateMigrationResult = serde_json::from_slice(&probe_bytes).unwrap();
+    assert_eq!(probe_res.changes.len(), 2);
+    for change in &probe_res.changes {
+        match change {
+            gateway_plugin_sdk::call::host::StateMigrationChange::Replace { key, value } => {
+                assert_state_matches_schema("quota_probes", value);
+                assert_eq!(value["schema"], 2);
+                if key == "acct_sentinel" {
+                    assert_eq!(value["snapshot"]["unlimitedQuota"], true);
+                    assert_eq!(value["snapshot"]["remainingBalance"], Value::Null);
+                }
+            }
+            _ => panic!("expected Replace migration change for quota_probes"),
+        }
     }
     host.shutdown(task).await;
 }

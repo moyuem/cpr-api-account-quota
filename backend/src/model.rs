@@ -17,7 +17,7 @@ use crate::{
 
 pub const POLICY_SCHEMA_VERSION: u32 = 3;
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
-pub const PROBE_SCHEMA_VERSION: u32 = 1;
+pub const PROBE_SCHEMA_VERSION: u32 = 2;
 pub const MAX_WATERMARK_IDS: usize = 128;
 pub const MAX_TRACKED_RUNNING_IDS: usize = 128;
 

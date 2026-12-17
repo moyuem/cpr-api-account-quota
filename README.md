@@ -45,7 +45,7 @@
 | 固定 SDK / CLI 提交 | `f19b3c6b37fbbabc66afac32de264c6ed2e6a863` |
 | 预构建目标平台 | `x86_64-unknown-linux-gnu`（可按需自行交叉编译 ARM64 / macOS） |
 | 声明扩展能力 | `scheduler (v4)`、`observer (v2)`、`maintenance (v1)`、`management (v2)`、`command_line (v1)` |
-| 私有状态命名空间 | `account_quotas`（策略，schema v3，可自 v1 / v2 迁移）、`quota_ledgers`（对账账本，v1）、`quota_probes`（探测快照，v1） |
+| 私有状态命名空间 | `account_quotas`（策略，schema v3，可自 v1 / v2 迁移）、`quota_ledgers`（对账账本，v1）、`quota_probes`（探测快照，schema v2，可自 v1 迁移） |
 
 ---
 

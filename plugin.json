@@ -429,10 +429,13 @@
     },
     {
       "namespace": "quota_probes",
-      "schemaVersion": 1,
+      "schemaVersion": 2,
       "maximumRecords": 5000,
       "maximumBytes": 8388608,
       "maximumValueBytes": 4096,
+      "migratesFrom": [
+        1
+      ],
       "schema": {
         "type": "object",
         "required": [
@@ -446,7 +449,7 @@
         "properties": {
           "schema": {
             "type": "integer",
-            "const": 1
+            "const": 2
           },
           "accountId": {
             "type": "string",

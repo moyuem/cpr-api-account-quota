@@ -12,7 +12,7 @@ const DEFAULT_NEWAPI_QUOTA_PER_UNIT: u128 = 500_000;
 const MIN_RATIO_NANO: u128 = 1_000_000; // 0.001
 const MAX_RATIO_NANO: u128 = 1_000_000_000_000; // 1000.0
 /// One API / New API 在 OpenAI 兼容账单接口中以 100_000_000 表示无限额度令牌
-const UNLIMITED_BILLING_SENTINEL: AmountNano = AmountNano(100_000_000 * NANO_PER_UNIT);
+pub const UNLIMITED_BILLING_SENTINEL: AmountNano = AmountNano(100_000_000 * NANO_PER_UNIT);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedBaseUrl {
