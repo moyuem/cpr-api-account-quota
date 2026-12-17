@@ -303,6 +303,19 @@ pub struct ProbeRecord {
     pub last_good_ratio: Option<String>,
     pub last_good_ratio_source: Option<String>,
     pub last_good_ratio_at_ms: Option<i64>,
+    /// 最近一次成功探测到的上游剩余余额（无限额时为 None）；瞬时失败时继续沿用
+    #[serde(default)]
+    pub last_good_balance: Option<String>,
+    /// 最近一次成功探测到的无限额标记
+    #[serde(default)]
+    pub last_good_unlimited_quota: Option<bool>,
+    #[serde(default)]
+    pub last_good_balance_at_ms: Option<i64>,
+    /// 记录 `last_good_balance` 探测时刻所属周期键与当时已用金额（探测点锚定法）
+    #[serde(default)]
+    pub anchor_cycle_key: Option<String>,
+    #[serde(default)]
+    pub anchor_usage_amount: Option<String>,
 }
 
 impl ProbeRecord {
@@ -310,14 +323,16 @@ impl ProbeRecord {
     pub fn from_snapshot(
         account_id: String,
         snapshot: ProbeSnapshot,
+        anchor: Option<(&str, AmountNano)>,
         previous: Option<&Self>,
     ) -> Self {
+        let sanitized = snapshot.sanitized();
         let (last_good_ratio, last_good_ratio_source, last_good_ratio_at_ms) =
-            match &snapshot.detected_ratio {
+            match &sanitized.detected_ratio {
                 Some(ratio) => (
                     Some(ratio.clone()),
-                    snapshot.ratio_source.clone(),
-                    Some(snapshot.probed_at_ms),
+                    sanitized.ratio_source.clone(),
+                    Some(sanitized.probed_at_ms),
                 ),
                 None => previous.map_or((None, None, None), |p| {
                     (
@@ -327,13 +342,47 @@ impl ProbeRecord {
                     )
                 }),
             };
+
+        let (
+            last_good_balance,
+            last_good_unlimited_quota,
+            last_good_balance_at_ms,
+            anchor_cycle_key,
+            anchor_usage_amount,
+        ) = if sanitized.unlimited_quota == Some(true) {
+            (None, Some(true), Some(sanitized.probed_at_ms), None, None)
+        } else if let Some(bal) = &sanitized.remaining_balance {
+            (
+                Some(bal.clone()),
+                Some(false),
+                Some(sanitized.probed_at_ms),
+                anchor.and_then(|(k, _)| clip_text(Some(k.to_owned()), 64)),
+                anchor.map(|(_, u)| u.to_decimal_string()),
+            )
+        } else {
+            previous.map_or((None, None, None, None, None), |p| {
+                (
+                    p.last_good_balance.clone(),
+                    p.last_good_unlimited_quota,
+                    p.last_good_balance_at_ms,
+                    p.anchor_cycle_key.clone(),
+                    p.anchor_usage_amount.clone(),
+                )
+            })
+        };
+
         Self {
             schema: PROBE_SCHEMA_VERSION,
             account_id,
-            snapshot: snapshot.sanitized(),
+            snapshot: sanitized,
             last_good_ratio: last_good_ratio.and_then(|v| clip_amount(Some(v))),
             last_good_ratio_source: clip_text(last_good_ratio_source, 128),
             last_good_ratio_at_ms,
+            last_good_balance: last_good_balance.and_then(|v| clip_amount(Some(v))),
+            last_good_unlimited_quota,
+            last_good_balance_at_ms,
+            anchor_cycle_key: clip_text(anchor_cycle_key, 64),
+            anchor_usage_amount: anchor_usage_amount.and_then(|v| clip_amount(Some(v))),
         }
     }
 
@@ -345,5 +394,38 @@ impl ProbeRecord {
             .as_deref()
             .or(self.last_good_ratio.as_deref())
             .and_then(|raw| AmountNano::parse_decimal(raw).ok())
+    }
+
+    /// 最近一次有效的上游无限额标记
+    #[must_use]
+    pub fn effective_unlimited(&self) -> Option<bool> {
+        self.snapshot
+            .unlimited_quota
+            .or(self.last_good_unlimited_quota)
+    }
+
+    /// 最近一次有效的上游剩余余额（若上游为无限额则返回 None）
+    #[must_use]
+    pub fn effective_balance(&self) -> Option<AmountNano> {
+        if self.effective_unlimited() == Some(true) {
+            return None;
+        }
+        self.snapshot
+            .remaining_balance
+            .as_deref()
+            .or(self.last_good_balance.as_deref())
+            .and_then(|raw| AmountNano::parse_decimal(raw).ok())
+    }
+
+    /// 取出与当前周期匹配的锚点已用金额；周期翻转或重置后归零
+    #[must_use]
+    pub fn anchor_usage_for_cycle(&self, cycle_key: &str) -> AmountNano {
+        if self.anchor_cycle_key.as_deref() != Some(cycle_key) {
+            return AmountNano::ZERO;
+        }
+        self.anchor_usage_amount
+            .as_deref()
+            .and_then(|raw| AmountNano::parse_decimal(raw).ok())
+            .unwrap_or(AmountNano::ZERO)
     }
 }

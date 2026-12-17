@@ -44,7 +44,6 @@ const draft = reactive<{
   probeVendor: UpstreamVendor
   probeIntervalMinutes: string
   autoAdjustLimitByRatio: boolean
-  useUpstreamGrantAsBase: boolean
   groupHint: string
 }>({
   policyMode: 'unlimited',
@@ -58,7 +57,6 @@ const draft = reactive<{
   probeVendor: 'auto',
   probeIntervalMinutes: '',
   autoAdjustLimitByRatio: false,
-  useUpstreamGrantAsBase: false,
   groupHint: '',
 })
 
@@ -67,7 +65,6 @@ function syncDraftFromAccount() {
   draft.policyMode = acc.policyMode
   draft.cycle = acc.customPolicy?.cycle ?? 'manual'
   draft.firstCycleDays = ''
-  // 策略只保存用户输入的金额上限；倍率折算后的生效上限是派生值，不回写
   draft.maxAmount = acc.customPolicy?.maxAmount ?? ''
   draft.maxTotalTokens = acc.customPolicy?.maxTotalTokens != null ? String(acc.customPolicy.maxTotalTokens) : ''
   draft.maxRequests = acc.customPolicy?.maxRequests != null ? String(acc.customPolicy.maxRequests) : ''
@@ -76,7 +73,6 @@ function syncDraftFromAccount() {
   draft.probeVendor = acc.probeConfig.vendor
   draft.probeIntervalMinutes = acc.probeConfig.intervalMinutes != null ? String(acc.probeConfig.intervalMinutes) : ''
   draft.autoAdjustLimitByRatio = acc.probeConfig.autoAdjustLimitByRatio
-  draft.useUpstreamGrantAsBase = acc.probeConfig.useUpstreamGrantAsBase ?? false
   draft.groupHint = acc.probeConfig.groupHint ?? ''
   validationError.value = ''
 }
@@ -156,13 +152,13 @@ function submitPolicy() {
       vendor: draft.probeVendor,
       intervalMinutes: probeInterval,
       autoAdjustLimitByRatio: draft.autoAdjustLimitByRatio,
-      useUpstreamGrantAsBase: draft.autoAdjustLimitByRatio && draft.useUpstreamGrantAsBase,
+      useUpstreamGrantAsBase: false,
       groupHint: groupHint === '' ? null : groupHint,
     },
   }
 
   if (draft.policyMode === 'custom') {
-    const amountRaw = draft.maxAmount.trim()
+    const amountRaw = draft.autoAdjustLimitByRatio ? '' : draft.maxAmount.trim()
     if (amountRaw !== '' && !/^\d+(?:\.\d{1,9})?$/.test(amountRaw)) {
       validationError.value = '金额上限必须是非负十进制数字（最多 9 位小数）'
       return
@@ -339,12 +335,14 @@ function calcRatio(used: number, limit: number | null): number {
 
 const amountPercent = computed(() => {
   const limit = props.account.effectivePolicy.maxAmount
-  if (!limit)
+  if (limit === null)
     return 0
   const usedNum = Number(props.account.usedAmount)
   const limitNum = Number(limit)
-  if (!Number.isFinite(usedNum) || !Number.isFinite(limitNum) || limitNum <= 0)
+  if (!Number.isFinite(usedNum) || !Number.isFinite(limitNum))
     return 0
+  if (limitNum <= 0)
+    return 100
   return Math.min(100, Math.round((usedNum / limitNum) * 1000) / 10)
 })
 
@@ -396,7 +394,7 @@ function formatTime(ms: number | null): string {
             未配置（不追踪用量）
           </span>
           <span v-if="account.probeConfig.autoAdjustLimitByRatio" class="aq-badge aq-badge-primary">
-            自动倍率调限
+            上游余额自动限额
           </span>
         </div>
         <div class="account-meta">
@@ -465,7 +463,7 @@ function formatTime(ms: number | null): string {
           <span>金额</span>
           <span class="aq-mono metric-num">
             {{ account.usedAmount }}
-            <template v-if="account.effectivePolicy.maxAmount">
+            <template v-if="account.effectivePolicy.maxAmount !== null">
               / {{ account.effectivePolicy.maxAmount }}
             </template>
             <template v-else> / 不限</template>
@@ -475,17 +473,21 @@ function formatTime(ms: number | null): string {
           <div
             class="progress-fill"
             :class="barColorClass(amountPercent, 'amount')"
-            :style="{ width: account.effectivePolicy.maxAmount ? `${amountPercent}%` : '0%' }"
+            :style="{ width: account.effectivePolicy.maxAmount !== null ? `${amountPercent}%` : '0%' }"
           />
         </div>
         <div class="metric-foot">
-          <span v-if="account.effectivePolicy.maxAmount">
+          <span v-if="account.effectivePolicy.maxAmount !== null">
             {{ amountPercent }}%
-            <template
-              v-if="account.effectivePolicy.baseAmount && account.effectivePolicy.baseAmount !== account.effectivePolicy.maxAmount"
-            >
-              （基准 {{ account.effectivePolicy.baseAmount }}）
+            <template v-if="account.effectivePolicy.autoUpstreamLimit && account.effectivePolicy.baseAmount !== null">
+              （余额 {{ account.effectivePolicy.baseAmount }} ÷ {{ account.effectivePolicy.effectiveRatio ?? '1' }}x<template v-if="account.effectivePolicy.ratioIsDefault"> 默认</template>）
             </template>
+          </span>
+          <span v-else-if="account.effectivePolicy.autoUpstreamLimit && account.probeSnapshot?.unlimitedQuota">
+            上游无限额度
+          </span>
+          <span v-else-if="account.effectivePolicy.autoUpstreamLimit">
+            等待上游余额探测
           </span>
           <span v-else>仅追踪统计</span>
           <span v-if="account.unknownCostRequests > 0" class="metric-warn">
@@ -555,8 +557,11 @@ function formatTime(ms: number | null): string {
         </span>
         <span v-if="account.probeSnapshot.unlimitedQuota" class="probe-kv">
           上游余额：<strong>无限额度</strong>
+          <template v-if="account.probeSnapshot.totalUsed">
+            （已用 <span class="aq-mono">{{ account.probeSnapshot.totalUsed }}</span>）
+          </template>
         </span>
-        <span v-else-if="account.probeSnapshot.remainingBalance" class="probe-kv">
+        <span v-else-if="account.probeSnapshot.remainingBalance !== null" class="probe-kv">
           上游剩余：<strong class="aq-mono">{{ account.probeSnapshot.remainingBalance }}</strong>
           <template v-if="account.probeSnapshot.totalGranted">
             / 总额 <span class="aq-mono">{{ account.probeSnapshot.totalGranted }}</span>
@@ -571,8 +576,8 @@ function formatTime(ms: number | null): string {
             （{{ account.probeSnapshot.ratioSource }}）
           </span>
         </span>
-        <span v-if="account.probeSnapshot.adjustedLimitAmount" class="probe-adjusted">
-          已按倍率自动调整金额上限 → <strong class="aq-mono">{{ account.probeSnapshot.adjustedLimitAmount }}</strong>
+        <span v-if="account.probeSnapshot.adjustedLimitAmount !== null" class="probe-adjusted">
+          自动金额上限 → <strong class="aq-mono">{{ account.probeSnapshot.adjustedLimitAmount }}</strong>
         </span>
         <span class="probe-time">探测于 {{ formatTime(account.probeSnapshot.probedAtMs) }}</span>
       </div>
@@ -653,10 +658,11 @@ function formatTime(ms: number | null): string {
               v-model="draft.maxAmount"
               class="aq-input aq-mono"
               type="text"
-              placeholder="例如 20 或 12.5"
+              :disabled="draft.autoAdjustLimitByRatio"
+              :placeholder="draft.autoAdjustLimitByRatio ? '已由上游余额 ÷ 倍率自动计算' : '例如 20 或 12.5'"
             />
             <span v-if="draft.autoAdjustLimitByRatio" class="field-hint">
-              已开启自动倍率调限：此处作为基准金额，实际生效上限 = 基准金额 ÷ 上游倍率
+              已启用上游自动限额：生效上限 = 探测时刻已用 + 上游剩余余额 ÷ 上游倍率（未获取到倍率默认 1x）
             </span>
           </label>
 
@@ -701,14 +707,10 @@ function formatTime(ms: number | null): string {
           </label>
           <label class="checkbox-row">
             <input v-model="draft.autoAdjustLimitByRatio" type="checkbox" />
-            <span>自动探测上游倍率并折算调整金额上限（例如基准 10、倍率 0.5x 时自动调整上限为 20）</span>
-          </label>
-          <label v-if="draft.autoAdjustLimitByRatio" class="checkbox-row">
-            <input v-model="draft.useUpstreamGrantAsBase" type="checkbox" />
-            <span>未填写金额上限时，以上游总额度（total_granted）作为折算基准（默认关闭）</span>
+            <span>按上游余额 ÷ 倍率自动计算金额上限（无需手填金额上限；未获取到倍率默认按 1x，采用探测点锚定避免消费缩水）</span>
           </label>
           <span v-if="draft.autoAdjustLimitByRatio && draft.policyMode !== 'custom'" class="field-hint">
-            提示：当前为「不限额」模式，仅展示探测到的余额与倍率；切换为「自定义限额」后才会自动按倍率调整金额上限。
+            提示：当前为「不限额」模式，仅展示探测到的余额与倍率；切换为「自定义限额」后才会自动应用金额上限。
           </span>
         </div>
 

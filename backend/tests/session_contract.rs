@@ -687,7 +687,7 @@ async fn end_to_end_quota_lifecycle() {
     let cli: CommandRegistration = serde_json::from_slice(&cli_bytes).unwrap();
     assert_eq!(cli.commands.len(), 5);
 
-    // 2. 设置策略：每周 + 首周期 4 天 + 基准 10 + 自动倍率（vip=0.5 → 生效 20）
+    // 2. 设置策略：每周 + 首周期 4 天 + 上游余额自动限额（无需手填上限；余额 10 / vip 0.5x → 生效 20）
     let (status, body) = host
         .management(
             "POST",
@@ -697,7 +697,7 @@ async fn end_to_end_quota_lifecycle() {
                 "policyMode": "custom",
                 "cycle": "weekly",
                 "firstCycleDays": 4,
-                "maxAmount": "10",
+                "maxAmount": "999",
                 "probeConfig": { "enabled": true, "vendor": "auto", "autoAdjustLimitByRatio": true }
             })),
         )
@@ -706,7 +706,11 @@ async fn end_to_end_quota_lifecycle() {
     let account = &body["account"];
     assert_eq!(account["effectivePolicy"]["maxAmount"], "20");
     assert_eq!(account["effectivePolicy"]["baseAmount"], "10");
-    assert_eq!(account["customPolicy"]["maxAmount"], "10");
+    assert_eq!(account["effectivePolicy"]["autoUpstreamLimit"], true);
+    assert_eq!(account["effectivePolicy"]["effectiveRatio"], "0.5");
+    assert_eq!(account["effectivePolicy"]["ratioIsDefault"], false);
+    assert_eq!(account["customPolicy"]["maxAmount"], Value::Null);
+    assert_eq!(account["probeSnapshot"]["detectedVendor"], "newapi");
     assert_eq!(account["probeSnapshot"]["detectedRatio"], "0.5");
     assert_eq!(account["probeSnapshot"]["adjustedLimitAmount"], "20");
     let start = account["cycleStartedAtMs"].as_i64().unwrap();
@@ -714,9 +718,9 @@ async fn end_to_end_quota_lifecycle() {
         account["nextResetAtMs"].as_i64().unwrap() - start,
         4 * 86_400_000
     );
-    // 策略记录只保存用户输入
+    // 开启自动限额后，策略不保存手填金额上限
     let stored = &host.state[&(POLICY_NS.to_owned(), "acct_api_1".to_owned())].0;
-    assert_eq!(stored["customPolicy"]["maxAmount"], "10");
+    assert_eq!(stored["customPolicy"]["maxAmount"], Value::Null);
 
     // 3. 实时累计 15：不写账本，调度放行
     let ledger_puts_before = host.puts_in(LEDGER_NS);
@@ -732,6 +736,35 @@ async fn end_to_end_quota_lifecycle() {
         host.schedule(&["acct_api_1", "acct_oauth_1"]).await,
         AccountScheduleDecision::Delegate
     );
+
+    // 3.5 上游余额按 0.5x 扣掉 7.5（剩 2.5）后再次探测：探测点锚定 15 + 2.5/0.5 = 20，限额不缩水
+    host.http_mocks.insert(
+        "https://relay.example.com/api/usage/token/".to_owned(),
+        (
+            200,
+            serde_json::to_vec(&json!({
+                "code": true,
+                "data": {
+                    "total_granted": 5_000_000,
+                    "total_used": 3_750_000,
+                    "total_available": 1_250_000,
+                    "unlimited_quota": false,
+                    "group": "vip"
+                }
+            }))
+            .unwrap(),
+        ),
+    );
+    let (probe_status, probe_body) = host
+        .management(
+            "POST",
+            "api/accounts/probe",
+            Some(json!({ "accountId": "acct_api_1" })),
+        )
+        .await;
+    assert_eq!(probe_status, 200, "{probe_body}");
+    assert_eq!(probe_body["account"]["effectivePolicy"]["maxAmount"], "20");
+    assert_eq!(probe_body["account"]["exceeded"], false);
 
     // 4. 再累计 6（21 ≥ 20）：停用原生账号 + 调度过滤
     host.observe(sample_completed("req_2", "acct_api_1", t0 + 10, "6", 800))
@@ -842,7 +875,7 @@ async fn end_to_end_quota_lifecycle() {
         AccountScheduleDecision::DelegateFiltered { .. }
     ));
 
-    // 9. 调高限额 → 不再触顶，调度放行
+    // 9. 切换为手动上限 100 → 不再触顶，调度放行
     let (status, _) = host
         .management(
             "POST",
@@ -852,7 +885,7 @@ async fn end_to_end_quota_lifecycle() {
                 "policyMode": "custom",
                 "cycle": "weekly",
                 "maxAmount": "100",
-                "probeConfig": { "enabled": true, "vendor": "auto", "autoAdjustLimitByRatio": true }
+                "probeConfig": { "enabled": true, "vendor": "auto", "autoAdjustLimitByRatio": false }
             })),
         )
         .await;
@@ -868,6 +901,42 @@ async fn end_to_end_quota_lifecycle() {
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["report"]["failedAccounts"], 0);
+
+    // 11. 模拟 New API /api/usage/token/ 未开放、/api/pricing 可用且账单返回 100000000 哨兵值：
+    //     应识别为 New API 无限额，不施加 99999999+ 的无意义限额
+    host.insert_account("acct_unlim", "openai", "api_key", true);
+    host.http_mocks
+        .remove("https://relay.example.com/api/usage/token/");
+    host.http_mocks.insert(
+        "https://relay.example.com/v1/dashboard/billing/subscription".to_owned(),
+        (
+            200,
+            serde_json::to_vec(&json!({
+                "hard_limit_usd": 100_000_000,
+                "system_hard_limit_usd": 100_000_000
+            }))
+            .unwrap(),
+        ),
+    );
+    let (status, body) = host
+        .management(
+            "POST",
+            "api/accounts/policy",
+            Some(json!({
+                "accountId": "acct_unlim",
+                "policyMode": "custom",
+                "cycle": "manual",
+                "probeConfig": { "enabled": true, "vendor": "auto", "autoAdjustLimitByRatio": true }
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let unlim = &body["account"];
+    assert_eq!(unlim["probeSnapshot"]["detectedVendor"], "newapi");
+    assert_eq!(unlim["probeSnapshot"]["unlimitedQuota"], true);
+    assert_eq!(unlim["probeSnapshot"]["remainingBalance"], Value::Null);
+    assert_eq!(unlim["effectivePolicy"]["maxAmount"], Value::Null);
+    assert_eq!(unlim["exceeded"], false);
 
     host.shutdown(task).await;
 }
@@ -1071,15 +1140,15 @@ fn assert_state_matches_schema(namespace: &str, value: &Value) {
 
 fn mock_newapi_upstream(host: &mut MockHost) {
     host.http_mocks.insert(
-        "https://relay.example.com/api/usage/token".to_owned(),
+        "https://relay.example.com/api/usage/token/".to_owned(),
         (
             200,
             serde_json::to_vec(&json!({
                 "code": true,
                 "data": {
-                    "total_granted": 5_000_000,
+                    "total_granted": 6_000_000,
                     "total_used": 1_000_000,
-                    "total_available": 4_000_000,
+                    "total_available": 5_000_000,
                     "unlimited_quota": false,
                     "group": "vip"
                 }

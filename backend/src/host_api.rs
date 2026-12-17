@@ -20,7 +20,7 @@ use gateway_plugin_sdk::{
 use serde_json::{Value, json};
 
 pub const API_KEY_AUTH_KIND: &str = "api_key";
-const MAX_UPSTREAM_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_UPSTREAM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// 原生启停分派超时；须小于 observer 阶段预算（见 main.rs）
 const SET_ENABLED_TIMEOUT_MS: u64 = 10_000;
 
@@ -158,7 +158,7 @@ pub async fn get_account_credential(
     }
 }
 
-/// 通过账号绑定的受管代理发起 GET 请求（遵守账号出站代理与凭据版本校验，单次响应限制 512 KiB）
+/// 通过账号绑定的受管代理发起 GET 请求（遵守账号出站代理与凭据版本校验，单次响应限制 4 MiB）
 pub async fn account_http_get(
     host: &HostClient,
     account_id: &str,

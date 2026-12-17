@@ -139,7 +139,8 @@ pub fn registration() -> CommandRegistration {
                     },
                     CommandParameter {
                         name: "auto-adjust-ratio".to_owned(),
-                        description: "探测到上游倍率时自动按倍率折算并调整金额上限".to_owned(),
+                        description: "按上游余额 ÷ 倍率自动计算金额上限（无需手填 --max-amount，未获取到倍率默认 1x）"
+                            .to_owned(),
                         value_type: CommandParameterType::Bool,
                         required: false,
                         sensitive: false,
@@ -147,7 +148,7 @@ pub fn registration() -> CommandRegistration {
                     },
                     CommandParameter {
                         name: "use-upstream-grant".to_owned(),
-                        description: "未设置金额上限时，允许以上游总额度（total_granted）作为倍率折算基准（需同时开启 auto-adjust-ratio）"
+                        description: "兼容保留参数（已忽略：开启 --auto-adjust-ratio 时自动使用上游剩余余额锚定计算）"
                             .to_owned(),
                         value_type: CommandParameterType::Bool,
                         required: false,

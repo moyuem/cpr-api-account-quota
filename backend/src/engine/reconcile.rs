@@ -28,6 +28,7 @@ use serde_json::json;
 use super::{QuotaEngine, fields, is_api_account, now_utc_ms};
 use crate::{
     cycle::MS_PER_MINUTE,
+    evaluate::{current_usage, due_rollover},
     host_api::{emit_log, get_runtime_account, get_usage_record, list_accounts, scan_usage},
     ledger::{ScannedRecord, apply_scan, usage_from_record},
     model::{LedgerRecord, ProbeRecord},
@@ -532,9 +533,25 @@ impl QuotaEngine {
         };
 
         let guard = slot.lock().await;
-        let previous = slot.read(|e| e.probe().cloned());
-        let record =
-            ProbeRecord::from_snapshot(account.account_id.clone(), snapshot, previous.as_ref());
+        let stored_at_ms = now_utc_ms();
+        let (previous, anchor) = slot.read(|e| {
+            let prev = e.probe().cloned();
+            let anchor = e.policy().and_then(|p| {
+                if due_rollover(p, self.config(), stored_at_ms).is_some() {
+                    None
+                } else {
+                    Some((p.cycle.cycle_key.clone(), current_usage(&e.view()).amount))
+                }
+            });
+            (prev, anchor)
+        });
+        let anchor_ref = anchor.as_ref().map(|(k, u)| (k.as_str(), *u));
+        let record = ProbeRecord::from_snapshot(
+            account.account_id.clone(),
+            snapshot,
+            anchor_ref,
+            previous.as_ref(),
+        );
         let stored = self
             .store()
             .mutate::<ProbeRecord>(

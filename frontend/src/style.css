@@ -191,6 +191,14 @@ body {
   border-color: var(--aq-primary);
 }
 
+.aq-input:disabled,
+.aq-select:disabled {
+  background: var(--aq-subtle);
+  color: var(--aq-text-2);
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
 .aq-mono {
   font-family: var(--aq-mono);
 }

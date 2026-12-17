@@ -106,23 +106,30 @@ impl UpdatePolicyInput {
                     vendor: p.vendor,
                     interval_minutes: p.interval_minutes,
                     auto_adjust_limit_by_ratio: p.auto_adjust_limit_by_ratio,
-                    use_upstream_grant_as_base: p.auto_adjust_limit_by_ratio
-                        && p.use_upstream_grant_as_base,
+                    use_upstream_grant_as_base: false,
                     group_hint,
                 })
             }
             None => None,
         };
 
+        let auto_upstream_limit = probe
+            .as_ref()
+            .is_some_and(|p| p.auto_adjust_limit_by_ratio);
         let custom = match self.policy_mode {
             PolicyMode::Custom => {
-                let max_amount = match self.max_amount.as_deref().map(str::trim) {
-                    Some(raw) if !raw.is_empty() => {
-                        let parsed = AmountNano::parse_decimal(raw)
-                            .map_err(|e| invalid(format!("invalid maxAmount: {e}")))?;
-                        (!parsed.is_zero()).then_some(parsed)
+                // 开启上游自动限额时禁用手填金额上限
+                let max_amount = if auto_upstream_limit {
+                    None
+                } else {
+                    match self.max_amount.as_deref().map(str::trim) {
+                        Some(raw) if !raw.is_empty() => {
+                            let parsed = AmountNano::parse_decimal(raw)
+                                .map_err(|e| invalid(format!("invalid maxAmount: {e}")))?;
+                            (!parsed.is_zero()).then_some(parsed)
+                        }
+                        _ => None,
                     }
-                    _ => None,
                 };
                 Some(CustomQuotaPolicy {
                     cycle: self.cycle.unwrap_or(CycleMode::Manual),
@@ -164,7 +171,11 @@ impl QuotaEngine {
         {
             let guard = slot.lock().await;
             self.persist_rollover(host, &slot, &guard, now_ms).await?;
-            let has_ratio = slot.read(|e| e.probe().and_then(|p| p.effective_ratio()).is_some());
+            let has_upstream_balance = slot.read(|e| {
+                e.probe().is_some_and(|p| {
+                    p.effective_balance().is_some() || p.effective_unlimited() == Some(true)
+                })
+            });
             self.store()
                 .mutate::<PolicyRecord>(
                     host,
@@ -175,8 +186,13 @@ impl QuotaEngine {
                         let prev_mode = p.policy_mode;
                         let prev_cycle = p.active_cycle_mode();
                         if let Some(probe) = &change.probe {
+                            let config_changed = probe.vendor != p.probe_config.vendor
+                                || probe.group_hint != p.probe_config.group_hint;
                             should_probe = (probe.wants_probe() && !p.probe_config.wants_probe())
-                                || (probe.auto_adjust_limit_by_ratio && !has_ratio);
+                                || (probe.auto_adjust_limit_by_ratio
+                                    && (!has_upstream_balance
+                                        || !p.probe_config.auto_adjust_limit_by_ratio
+                                        || config_changed));
                             p.probe_config = probe.clone();
                         }
                         p.policy_mode = change.mode;
@@ -294,7 +310,14 @@ impl QuotaEngine {
         }
         self.persist_reset(host, &slot, &guard, reason, now_ms)
             .await?;
+        let auto_probe = slot.read(|e| {
+            e.policy()
+                .is_some_and(|p| p.probe_config.auto_adjust_limit_by_ratio)
+        });
         drop(guard);
+        if auto_probe && account.enabled {
+            let _ = self.probe_and_store(host, &account, &slot).await;
+        }
         emit_log(
             host,
             "api_quota.manual_reset",
@@ -412,9 +435,10 @@ mod tests {
     }
 
     #[test]
-    fn upstream_anchor_only_with_ratio_adjust() {
+    fn auto_upstream_limit_clears_manual_amount() {
         let v = UpdatePolicyInput {
             probe_config: Some(ProbeConfigInput {
+                auto_adjust_limit_by_ratio: true,
                 use_upstream_grant_as_base: true,
                 ..ProbeConfigInput::default()
             }),
@@ -423,5 +447,6 @@ mod tests {
         .validate(0)
         .unwrap();
         assert!(!v.probe.unwrap().use_upstream_grant_as_base);
+        assert!(v.custom.unwrap().max_amount.is_none());
     }
 }

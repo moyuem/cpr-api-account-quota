@@ -18,11 +18,11 @@
   - 支持预警比例（`warningPercent`）与提前止损比例（`stopPercent`），并显式统计或按兜底单价折算无宿主定价（`cost = unknown`）的请求。
 - **上游 API Key 余额查询与倍率自动探测（可选）**：
   - 经宿主受管账号代理（`HostClient::account_http`）查询常见上游余额与倍率：
-    - **New API / One API / Veloera**：查询 `/api/usage/token`、`/api/status`（`quota_per_unit`）与 `/api/pricing`（`group_ratio`）；
+    - **New API / One API / Veloera**：查询 `/api/usage/token/`、`/api/status`（`quota_per_unit`）与 `/api/pricing`（`group_ratio`），并在令牌接口未开放时回退 OpenAI 兼容账单并自动识别 `100000000` 无限额哨兵值；
     - **Sub2API**：查询 `/v1/usage` 与 `/v1/sub2api/billing`（`balance` / `subscription` / `rate_multiplier`）；
     - **上游 CPR 网关**：查询 `/v1/usage`；
     - **OpenAI 官方 / 兼容账单**：探测 `/v1/dashboard/billing/subscription` 与 `/usage`（对官方标准 Key 403/401 给出清晰说明）。
-  - **自动按倍率折算金额上限**：开启「自动探测上游倍率并折算调整金额上限」后，以用户设定的基准金额按 `生效金额上限 = 基准金额 ÷ 上游倍率` 自动调整（例如基准 `10`、探测倍率 `0.5x` 时生效上限调整为 `20`；倍率 `2.0x` 时调整为 `5`），并保留原始基准金额避免重复累除。
+  - **上游余额 ÷ 倍率自动限额（探测点锚定法）**：开启「按上游余额 ÷ 倍率自动计算金额上限」后无需手填金额上限（勾选后禁用手填输入框）；每次探测按 `生效金额上限 = 探测时刻周期已用 + 上游剩余余额 ÷ 倍率` 计算（未探测到倍率默认按 `1x`），正常消费不会导致限额缩水，外部消耗/充值/倍率调整会自动校准，上游无限额自动跳过、余额归零立即停用。
   - **低频定时轮询**：默认每 **15 分钟** 探测一次（可全局或单账号调整，范围 `5–1440` 分钟），并支持随时点击「查余额/倍率」手动触发。
 - **调度过滤为主、原生停用兜底**：
   - 限额拦截以 `scheduler v4` `DelegateFiltered` 为准，调度器只读进程内快照，稳态下不发起任何宿主回调；
@@ -39,7 +39,7 @@
 | 项目 | 说明 |
 | --- | --- |
 | 插件 ID | `cpr-community.api-account-quota` |
-| 插件版本 | `0.1.2` |
+| 插件版本 | `0.1.3` |
 | 清单 / 协议版本 | `manifestVersion: 2` / `protocolVersion: 7` |
 | 兼容宿主版本 | `codex-proxy-rs >=3.66.0-rc.4, <4.0.0` |
 | 固定 SDK / CLI 提交 | `f19b3c6b37fbbabc66afac32de264c6ed2e6a863` |
@@ -110,13 +110,12 @@ API 账号触顶后若被插件停用，管理员在原生 **「账号管理 →
 # 查看所有 API 账号额度与上游探测状态
 codex-proxy-rs plugin <instance-id> list
 
-# 设置自定义限额：每周（7天）、首个周期只剩 4 天、基准金额 10、开启 New API 自动倍率调限
+# 设置自定义限额：每周（7天）、首个周期只剩 4 天、按上游余额 ÷ 倍率自动限额
 codex-proxy-rs plugin <instance-id> set-limit \
   --account-id acct_xxx \
   --mode custom \
   --cycle weekly \
   --first-cycle-days 4 \
-  --max-amount 10 \
   --probe-enabled true \
   --probe-vendor auto \
   --probe-interval 15 \
@@ -124,10 +123,6 @@ codex-proxy-rs plugin <instance-id> set-limit \
 
 # 将账号设为不限额
 codex-proxy-rs plugin <instance-id> set-limit --account-id acct_xxx --mode unlimited
-
-# 未填写金额上限时，以上游总额度作为倍率折算基准（显式开启）
-codex-proxy-rs plugin <instance-id> set-limit --account-id acct_xxx --mode custom \
-  --auto-adjust-ratio true --use-upstream-grant true
 
 # 立即探测指定账号的上游余额与倍率
 codex-proxy-rs plugin <instance-id> probe --account-id acct_xxx
@@ -141,7 +136,7 @@ codex-proxy-rs plugin <instance-id> sync
 
 ---
 
-## 架构说明（v0.1.2）
+## 架构说明（v0.1.3）
 
 - **状态拆分**：策略（含周期排期与原生停用标记）、对账账本、探测快照分别存放在三个命名空间，按变更频率独立写入；倍率折算后的金额上限是派生值，只在评估时计算，不回写用户策略。
 - **单写者**：每个插件实例只有一个进程，进程内缓存即权威视图；每个账号一把写锁，写入直接以缓存版本做 CAS，冲突时才回源。

@@ -35,6 +35,9 @@ export interface EffectivePolicy {
   cycle: CycleMode
   maxAmount: string | null
   baseAmount: string | null
+  autoUpstreamLimit: boolean
+  effectiveRatio: string | null
+  ratioIsDefault: boolean
   maxTotalTokens: number | null
   maxRequests: number | null
   stopPercent: number
