@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    engine::{QuotaEngine, ReconcileOptions, UpdatePolicyInput},
     model::ResetReason,
-    service::{QuotaEngine, UpdatePolicyInput},
 };
 
 const JSON_CONTENT_TYPE: &str = "application/json";
@@ -35,6 +35,12 @@ struct SyncAccountsBody {
 struct ToggleAccountBody {
     account_id: String,
     enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProbeAccountBody {
+    account_id: String,
 }
 
 const fn default_true() -> bool {
@@ -75,6 +81,12 @@ pub fn registration() -> ManagementRegistration {
                 request_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
                 response_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
             },
+            ManagementRoute {
+                method: "POST".to_owned(),
+                path: "api/accounts/probe".to_owned(),
+                request_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
+                response_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
+            },
         ],
         resources: vec![
             ManagementResource {
@@ -98,7 +110,7 @@ pub fn registration() -> ManagementRegistration {
             id: "quotas".to_owned(),
             title: "API 账号额度".to_owned(),
             description: Some(
-                "管理全平台 API Key 账号的 USD 费用、Token 与请求数上限，支持触顶自动停用与一键重置"
+                "管理全平台 API Key 账号的金额、Token 与请求数上限，支持自定义首周期、触顶自动停用与上游余额/倍率探测"
                     .to_owned(),
             ),
             entry: "web/index.html".to_owned(),
@@ -162,10 +174,16 @@ pub async fn handle(
                     Err(_) => return json_reply(400, &json!({ "error": "对账请求参数无效" })),
                 }
             };
-            match engine
-                .handle_reconcile(&host, body.account_id.as_deref())
-                .await
-            {
+            // 单账号同步只串行化该账号；全量同步不含上游探测，遇维护对账进行中返回 409
+            let result = match body.account_id.as_deref() {
+                Some(account_id) => engine.reconcile_account(&host, account_id).await,
+                None => {
+                    engine
+                        .handle_reconcile(&host, ReconcileOptions::ON_DEMAND)
+                        .await
+                }
+            };
+            match result {
                 Ok(report) => json_reply(200, &json!({ "report": report })),
                 Err(fault) => fault_reply(&fault),
             }
@@ -180,6 +198,15 @@ pub async fn handle(
                     Err(fault) => fault_reply(&fault),
                 },
                 Err(_) => json_reply(400, &json!({ "error": "启停请求参数无效" })),
+            }
+        }
+        ("POST", "api/accounts/probe") => {
+            match serde_json::from_slice::<ProbeAccountBody>(&payload) {
+                Ok(body) => match engine.probe_account(&host, &body.account_id).await {
+                    Ok(account) => json_reply(200, &json!({ "account": account })),
+                    Err(fault) => fault_reply(&fault),
+                },
+                Err(_) => json_reply(400, &json!({ "error": "上游探测请求参数无效" })),
             }
         }
         _ => json_reply(404, &json!({ "error": "未找到管理路由" })),
@@ -213,13 +240,52 @@ fn fault_reply(fault: &PluginFault) -> Result<TypedReply<ManagementResponse>, Pl
 }
 
 fn parse_query_param(query: &str, key: &str) -> Option<String> {
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-            && !v.trim().is_empty()
-        {
-            return Some(v.trim().to_owned());
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| percent_decode(k) == key)
+        .map(|(_, v)| percent_decode(v).trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// 解码 `application/x-www-form-urlencoded` 查询值；非法转义按原样保留
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+                match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 3;
+                        continue;
+                    }
+                    None => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
         }
+        i += 1;
     }
-    None
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_params_are_percent_decoded() {
+        assert_eq!(
+            parse_query_param("provider=open%61i&x=1", "provider").as_deref(),
+            Some("openai")
+        );
+        assert_eq!(parse_query_param("provider=", "provider"), None);
+        assert_eq!(parse_query_param("a=%zz", "a").as_deref(), Some("%zz"));
+        assert_eq!(parse_query_param("a=%4", "a").as_deref(), Some("%4"));
+    }
 }

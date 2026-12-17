@@ -8,6 +8,7 @@ import type {
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import {
   fetchOverview,
+  probeAccountUpstream,
   resetAccountQuota,
   syncAccountsUsage,
   toggleAccountEnabled,
@@ -19,6 +20,7 @@ import SummaryCards from './components/SummaryCards.vue'
 const loading = ref(true)
 const syncing = ref(false)
 const busyAccountId = ref<string | null>(null)
+const probingAccountId = ref<string | null>(null)
 const errorMessage = ref('')
 const noticeMessage = ref('')
 const overview = ref<OverviewResponse | null>(null)
@@ -121,13 +123,44 @@ async function handleToggleEnabled(accountId: string, enabled: boolean) {
   }
 }
 
+async function handleProbeUpstream(accountId: string) {
+  probingAccountId.value = accountId
+  errorMessage.value = ''
+  noticeMessage.value = ''
+  try {
+    const updated = await probeAccountUpstream(accountId)
+    replaceAccount(updated)
+    const snap = updated.probeSnapshot
+    if (snap?.status === 'ok' || snap?.status === 'partial') {
+      const parts: string[] = []
+      if (snap.remainingBalance)
+        parts.push(`剩余 ${snap.remainingBalance}`)
+      if (snap.detectedRatio)
+        parts.push(`倍率 ${snap.detectedRatio}x`)
+      if (snap.adjustedLimitAmount)
+        parts.push(`已自动调整金额上限至 ${snap.adjustedLimitAmount}`)
+      noticeMessage.value = `账号 ${updated.name || updated.accountId} 上游探测完成${parts.length > 0 ? `：${parts.join('，')}` : ''}`
+    }
+    else {
+      noticeMessage.value = `账号 ${updated.name || updated.accountId} 上游探测返回：${snap?.message ?? snap?.status ?? '未知状态'}`
+    }
+    await loadOverview()
+  }
+  catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : '上游余额/倍率探测失败'
+  }
+  finally {
+    probingAccountId.value = null
+  }
+}
+
 async function handleSyncAll() {
   syncing.value = true
   errorMessage.value = ''
   noticeMessage.value = ''
   try {
     const report = await syncAccountsUsage()
-    noticeMessage.value = `对账完成：检查 ${report.checkedAccounts} 个 API 账号，补入 ${report.absorbedRecords} 条用量，周期重置 ${report.autoResetAccounts} 个，原生联动重置 ${report.nativeReenableResets} 个。`
+    noticeMessage.value = `对账完成：检查 ${report.checkedAccounts} 个已配置账号，补入 ${report.absorbedRecords} 条用量，周期重置 ${report.autoResetAccounts} 个，触顶停用 ${report.autoDisabledAccounts} 个，恢复启用 ${report.reenabledAccounts} 个，原生联动重置 ${report.nativeReenableResets} 个${report.failedAccounts > 0 ? `，${report.failedAccounts} 个账号对账失败（详见宿主日志）` : ''}。`
     await loadOverview()
   }
   catch (err) {
@@ -155,19 +188,11 @@ const filteredAccounts = computed(() => {
   })
 })
 
-const globalDefaultsText = computed(() => {
+const globalSummaryText = computed(() => {
   const cfg = overview.value?.config
   if (!cfg)
     return ''
-  const parts: string[] = []
-  if (cfg.defaultMaxCostUsd)
-    parts.push(`USD $${cfg.defaultMaxCostUsd}`)
-  if (cfg.defaultMaxTotalTokens)
-    parts.push(`Token ${new Intl.NumberFormat('zh-CN').format(cfg.defaultMaxTotalTokens)}`)
-  if (cfg.defaultMaxRequests)
-    parts.push(`请求 ${new Intl.NumberFormat('zh-CN').format(cfg.defaultMaxRequests)} 次`)
-  const limitText = parts.length > 0 ? parts.join(' / ') : '默认不限（按需单账号配置）'
-  return `默认周期：${cfg.defaultCycle} · 默认上限：${limitText} · 触顶自动停用：${cfg.autoDisableOnLimit ? '开' : '关'} · 原生启用联动重置：${cfg.autoResetOnNativeReenable ? '开' : '关'}`
+  return `触顶自动停用：${cfg.autoDisableOnLimit ? '开' : '关'} · 原生启用联动重置：${cfg.autoResetOnNativeReenable ? '开' : '关'} · 预警 ${cfg.warningPercent}% / 停止 ${cfg.stopPercent}% · 上游默认探测间隔：${cfg.upstreamProbeIntervalMinutes} 分钟`
 })
 
 onMounted(() => {
@@ -194,7 +219,7 @@ onUnmounted(() => {
     </div>
 
     <div v-if="overview" class="aq-banner aq-banner-info">
-      <span>{{ globalDefaultsText }}</span>
+      <span>{{ globalSummaryText }}</span>
       <div class="toolbar-actions">
         <button type="button" class="aq-btn aq-btn-sm" :disabled="syncing || loading" @click="handleSyncAll">
           {{ syncing ? '对账中...' : '立即对账同步' }}
@@ -225,8 +250,7 @@ onUnmounted(() => {
         <option value="exceeded">已触顶停止</option>
         <option value="warning">接近上限</option>
         <option value="normal">受限正常</option>
-        <option value="unlimited">未设上限</option>
-        <option value="exempt">已豁免</option>
+        <option value="unlimited">不限额</option>
       </select>
     </section>
 
@@ -249,10 +273,14 @@ onUnmounted(() => {
         :key="item.accountId"
         :account="item"
         :busy="busyAccountId === item.accountId"
-        :auto-reset-on-native-reenable="overview?.config.autoResetOnNativeReenable ?? true"
+        :probing="probingAccountId === item.accountId"
+        :auto-reset-on-native-reenable="overview?.config.autoResetOnNativeReenable ?? false"
+        :default-probe-interval-minutes="overview?.config.upstreamProbeIntervalMinutes ?? 15"
+        :timezone-offset-minutes="overview?.config.timezoneOffsetMinutes ?? 480"
         @save-policy="handleSavePolicy"
         @reset-quota="handleResetQuota"
         @toggle-enabled="handleToggleEnabled"
+        @probe-upstream="handleProbeUpstream"
       />
     </section>
   </main>

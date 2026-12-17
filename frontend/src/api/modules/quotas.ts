@@ -1,11 +1,13 @@
 import { requestJson } from '../request'
 
 export type CycleMode = 'manual' | 'daily' | 'weekly' | 'monthly'
-export type PolicyMode = 'inherit_default' | 'custom' | 'exempt'
+export type PolicyMode = 'unlimited' | 'custom'
 export type ResetReason = 'initial' | 'manual_plugin' | 'native_reenable' | 'scheduled_cycle' | 'cli'
-export type LimitDimension = 'cost_usd' | 'total_tokens' | 'requests'
-export type AccountQuotaStatus = 'unlimited' | 'exempt' | 'normal' | 'warning' | 'exceeded'
+export type LimitDimension = 'amount' | 'total_tokens' | 'requests'
+export type AccountQuotaStatus = 'unlimited' | 'normal' | 'warning' | 'exceeded'
 export type UnknownCostMode = 'warn_only' | 'fallback_per_1m_tokens'
+export type UpstreamVendor = 'auto' | 'newapi' | 'sub2api' | 'cpr' | 'openai'
+export type ProbeStatus = 'ok' | 'partial' | 'unsupported' | 'account_disabled' | 'error'
 
 export interface PluginConfig {
   autoDisableOnLimit: boolean
@@ -14,17 +16,15 @@ export interface PluginConfig {
   warningPercent: number
   stopPercent: number
   timezoneOffsetMinutes: number
-  defaultCycle: CycleMode
-  defaultMaxCostUsd: string | null
-  defaultMaxTotalTokens: number | null
-  defaultMaxRequests: number | null
   unknownCostMode: UnknownCostMode
-  fallbackUsdPer1MTokens: string
+  fallbackAmountPer1MTokens: string
+  upstreamProbeIntervalMinutes: number
 }
 
 export interface CustomQuotaPolicy {
   cycle: CycleMode
-  maxCostUsd: string | null
+  maxAmount: string | null
+  baseAmount: string | null
   maxTotalTokens: number | null
   maxRequests: number | null
   stopPercent: number | null
@@ -33,11 +33,38 @@ export interface CustomQuotaPolicy {
 export interface EffectivePolicy {
   mode: PolicyMode
   cycle: CycleMode
-  maxCostUsd: string | null
+  maxAmount: string | null
+  baseAmount: string | null
   maxTotalTokens: number | null
   maxRequests: number | null
   stopPercent: number
   warningPercent: number
+}
+
+export interface ProbeConfig {
+  enabled: boolean
+  vendor: UpstreamVendor
+  intervalMinutes: number | null
+  autoAdjustLimitByRatio: boolean
+  useUpstreamGrantAsBase: boolean
+  groupHint: string | null
+}
+
+export interface ProbeSnapshot {
+  probedAtMs: number
+  status: ProbeStatus
+  detectedVendor: string | null
+  remainingBalance: string | null
+  totalGranted: string | null
+  totalUsed: string | null
+  unlimitedQuota: boolean | null
+  detectedGroup: string | null
+  detectedRatio: string | null
+  ratioSource: string | null
+  /** 按倍率实时折算出的生效金额上限（派生值，不持久化） */
+  adjustedLimitAmount: string | null
+  lastGoodRatio: string | null
+  message: string | null
 }
 
 export interface AccountQuotaView {
@@ -47,6 +74,8 @@ export interface AccountQuotaView {
   email: string | null
   enabled: boolean
   credentialState: string
+  /** 是否已为该账号保存过策略；未配置的账号不追踪用量 */
+  configured: boolean
   policyMode: PolicyMode
   customPolicy: CustomQuotaPolicy | null
   effectivePolicy: EffectivePolicy
@@ -56,7 +85,7 @@ export interface AccountQuotaView {
   lastResetAtMs: number
   lastResetReason: ResetReason
   resetCount: number
-  usedCostUsd: string
+  usedAmount: string
   usedTotalTokens: number
   usedInputTokens: number
   usedOutputTokens: number
@@ -67,17 +96,23 @@ export interface AccountQuotaView {
   exceededReasons: LimitDimension[]
   autoDisabledByPlugin: boolean
   autoDisabledAtMs: number | null
+  /** 管理员已在本周期手动启用触顶账号：插件不再自动停用，调度过滤仍生效 */
+  nativeOverride: boolean
+  probeConfig: ProbeConfig
+  probeSnapshot: ProbeSnapshot | null
   reconciledUntilMs: number
+  livePendingEvents: number
   updatedAtMs: number
+  stateError: string | null
 }
 
 export interface OverviewSummary {
   totalApiAccounts: number
   enforcedAccounts: number
+  unlimitedAccounts: number
   warningAccounts: number
   exceededAccounts: number
   autoDisabledAccounts: number
-  exemptAccounts: number
   unknownCostRequests: number
 }
 
@@ -89,14 +124,26 @@ export interface OverviewResponse {
   accounts: AccountQuotaView[]
 }
 
+export interface ProbeConfigPayload {
+  enabled: boolean
+  vendor: UpstreamVendor
+  intervalMinutes?: number | null
+  autoAdjustLimitByRatio: boolean
+  useUpstreamGrantAsBase?: boolean
+  groupHint?: string | null
+}
+
 export interface UpdatePolicyPayload {
   accountId: string
   policyMode: PolicyMode
   cycle?: CycleMode | null
-  maxCostUsd?: string | null
+  firstCycleDays?: number | null
+  firstResetAtMs?: number | null
+  maxAmount?: string | null
   maxTotalTokens?: number | null
   maxRequests?: number | null
   stopPercent?: number | null
+  probeConfig?: ProbeConfigPayload
 }
 
 export interface SyncReport {
@@ -104,7 +151,12 @@ export interface SyncReport {
   absorbedRecords: number
   autoResetAccounts: number
   nativeReenableResets: number
+  nativeOverrides: number
   autoDisabledAccounts: number
+  reenabledAccounts: number
+  probedAccounts: number
+  skippedProbes: number
+  failedAccounts: number
 }
 
 export function fetchOverview(provider?: string): Promise<OverviewResponse> {
@@ -148,6 +200,15 @@ export async function toggleAccountEnabled(accountId: string, enabled: boolean):
     method: 'POST',
     path: 'api/accounts/toggle',
     body: { accountId, enabled },
+  })
+  return res.account
+}
+
+export async function probeAccountUpstream(accountId: string): Promise<AccountQuotaView> {
+  const res = await requestJson<{ account: AccountQuotaView }>({
+    method: 'POST',
+    path: 'api/accounts/probe',
+    body: { accountId },
   })
   return res.account
 }

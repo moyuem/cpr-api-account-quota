@@ -11,8 +11,8 @@ use gateway_plugin_sdk::{
 
 use crate::{
     cycle::CycleMode,
-    model::{PolicyMode, ResetReason},
-    service::{QuotaEngine, UpdatePolicyInput},
+    engine::{ProbeConfigInput, QuotaEngine, ReconcileOptions, UpdatePolicyInput},
+    model::{PolicyMode, ResetReason, UpstreamVendor},
 };
 
 #[must_use]
@@ -21,7 +21,7 @@ pub fn registration() -> CommandRegistration {
         commands: vec![
             CommandDescriptor {
                 name: "list".to_owned(),
-                description: "列出所有 API Key 账号的当前额度策略、已用与状态".to_owned(),
+                description: "列出所有 API Key 账号的当前额度策略、已用与上游探测状态".to_owned(),
                 parameters: vec![
                     CommandParameter {
                         name: "provider".to_owned(),
@@ -43,7 +43,8 @@ pub fn registration() -> CommandRegistration {
             },
             CommandDescriptor {
                 name: "set-limit".to_owned(),
-                description: "为指定 API Key 账号配置额度策略（支持多维上限与周期）".to_owned(),
+                description: "为指定 API Key 账号配置额度策略（自定义限额 / 不限额）与上游探测"
+                    .to_owned(),
                 parameters: vec![
                     CommandParameter {
                         name: "account-id".to_owned(),
@@ -55,7 +56,8 @@ pub fn registration() -> CommandRegistration {
                     },
                     CommandParameter {
                         name: "mode".to_owned(),
-                        description: "策略模式：inherit_default | custom | exempt".to_owned(),
+                        description: "策略模式：custom（自定义限额）| unlimited（不限额）"
+                            .to_owned(),
                         value_type: CommandParameterType::String,
                         required: true,
                         sensitive: false,
@@ -63,7 +65,7 @@ pub fn registration() -> CommandRegistration {
                     },
                     CommandParameter {
                         name: "cycle".to_owned(),
-                        description: "重置周期（custom 时有效）：manual | daily | weekly | monthly"
+                        description: "重置周期：manual | daily | weekly（7天）| monthly（自然月）"
                             .to_owned(),
                         value_type: CommandParameterType::String,
                         required: false,
@@ -71,8 +73,17 @@ pub fn registration() -> CommandRegistration {
                         default: None,
                     },
                     CommandParameter {
-                        name: "max-cost-usd".to_owned(),
-                        description: "USD 金额上限（十进制字符串，0 或留空表示不限）".to_owned(),
+                        name: "first-cycle-days".to_owned(),
+                        description: "首个周期自定义剩余天数（1-365，例如填 4 表示 4 天后首次重置）"
+                            .to_owned(),
+                        value_type: CommandParameterType::Int,
+                        required: false,
+                        sensitive: false,
+                        default: None,
+                    },
+                    CommandParameter {
+                        name: "max-amount".to_owned(),
+                        description: "金额上限（十进制数字，0 或留空表示不限）".to_owned(),
                         value_type: CommandParameterType::String,
                         required: false,
                         sensitive: false,
@@ -98,6 +109,56 @@ pub fn registration() -> CommandRegistration {
                         name: "stop-percent".to_owned(),
                         description: "停止调度比例（50-100，省略沿用全局配置）".to_owned(),
                         value_type: CommandParameterType::Int,
+                        required: false,
+                        sensitive: false,
+                        default: None,
+                    },
+                    CommandParameter {
+                        name: "probe-enabled".to_owned(),
+                        description: "是否开启定时上游余额/倍率探测".to_owned(),
+                        value_type: CommandParameterType::Bool,
+                        required: false,
+                        sensitive: false,
+                        default: None,
+                    },
+                    CommandParameter {
+                        name: "probe-vendor".to_owned(),
+                        description: "上游类型：auto | newapi | sub2api | cpr | openai".to_owned(),
+                        value_type: CommandParameterType::String,
+                        required: false,
+                        sensitive: false,
+                        default: None,
+                    },
+                    CommandParameter {
+                        name: "probe-interval".to_owned(),
+                        description: "上游探测间隔（分钟，5-1440，留空默认 15）".to_owned(),
+                        value_type: CommandParameterType::Int,
+                        required: false,
+                        sensitive: false,
+                        default: None,
+                    },
+                    CommandParameter {
+                        name: "auto-adjust-ratio".to_owned(),
+                        description: "探测到上游倍率时自动按倍率折算并调整金额上限".to_owned(),
+                        value_type: CommandParameterType::Bool,
+                        required: false,
+                        sensitive: false,
+                        default: None,
+                    },
+                    CommandParameter {
+                        name: "use-upstream-grant".to_owned(),
+                        description: "未设置金额上限时，允许以上游总额度（total_granted）作为倍率折算基准（需同时开启 auto-adjust-ratio）"
+                            .to_owned(),
+                        value_type: CommandParameterType::Bool,
+                        required: false,
+                        sensitive: false,
+                        default: None,
+                    },
+                    CommandParameter {
+                        name: "group-hint".to_owned(),
+                        description: "可选：上游分组名称提示（用于 New API 匹配 group_ratio）"
+                            .to_owned(),
+                        value_type: CommandParameterType::String,
                         required: false,
                         sensitive: false,
                         default: None,
@@ -139,6 +200,19 @@ pub fn registration() -> CommandRegistration {
                     default: None,
                 }],
             },
+            CommandDescriptor {
+                name: "probe".to_owned(),
+                description: "立即查询指定 API Key 账号的上游余额与倍率（支持自动按倍率调限）"
+                    .to_owned(),
+                parameters: vec![CommandParameter {
+                    name: "account-id".to_owned(),
+                    description: "目标 API 账号 ID".to_owned(),
+                    value_type: CommandParameterType::String,
+                    required: true,
+                    sensitive: false,
+                    default: None,
+                }],
+            },
         ],
     }
 }
@@ -153,9 +227,10 @@ pub async fn handle(
         "set-limit" => run_set_limit(engine, &host, &request.arguments).await,
         "reset" => run_reset(engine, &host, &request.arguments).await,
         "sync" => run_sync(engine, &host, &request.arguments).await,
+        "probe" => run_probe(engine, &host, &request.arguments).await,
         other => fail(
             2,
-            format!("未知命令：{other}\n可用命令：list, set-limit, reset, sync\n"),
+            format!("未知命令：{other}\n可用命令：list, set-limit, reset, sync, probe\n"),
         ),
     };
     Ok(TypedReply::new(output))
@@ -194,14 +269,10 @@ async fn run_set_limit(
         return fail(2, "缺少必填参数 --mode\n".to_owned());
     };
     let policy_mode = match mode_raw.as_str() {
-        "inherit_default" | "inherit" => PolicyMode::InheritDefault,
+        "unlimited" | "exempt" => PolicyMode::Unlimited,
         "custom" => PolicyMode::Custom,
-        "exempt" => PolicyMode::Exempt,
         _ => {
-            return fail(
-                2,
-                "无效的 --mode，可选值：inherit_default | custom | exempt\n".to_owned(),
-            );
+            return fail(2, "无效的 --mode，可选值：custom | unlimited\n".to_owned());
         }
     };
     let cycle = match get_string(args, "cycle").as_deref() {
@@ -217,32 +288,79 @@ async fn run_set_limit(
             );
         }
     };
-    let max_total_tokens = match get_i64(args, "max-total-tokens") {
-        Some(v) if v < 0 => return fail(2, "--max-total-tokens 不能为负数\n".to_owned()),
-        Some(v) => Some(v as u64),
-        None => None,
+    // 数值范围由 UpdatePolicyInput::validate 统一校验，这里只做类型转换
+    let Ok(first_cycle_days) = get_i32(args, "first-cycle-days")
+        .map(u32::try_from)
+        .transpose()
+    else {
+        return fail(2, "--first-cycle-days 不能为负数\n".to_owned());
     };
-    let max_requests = match get_i64(args, "max-requests") {
-        Some(v) if v < 0 => return fail(2, "--max-requests 不能为负数\n".to_owned()),
-        Some(v) => Some(v as u64),
-        None => None,
+    let Ok(max_total_tokens) = get_i64(args, "max-total-tokens")
+        .map(u64::try_from)
+        .transpose()
+    else {
+        return fail(2, "--max-total-tokens 不能为负数\n".to_owned());
     };
-    let stop_percent = match get_i32(args, "stop-percent") {
-        Some(v) if !(50..=100).contains(&v) => {
-            return fail(2, "--stop-percent 必须在 50..=100 之间\n".to_owned());
-        }
-        Some(v) => Some(v as u8),
-        None => None,
+    let Ok(max_requests) = get_i64(args, "max-requests").map(u64::try_from).transpose() else {
+        return fail(2, "--max-requests 不能为负数\n".to_owned());
+    };
+    let Ok(stop_percent) = get_i32(args, "stop-percent").map(u8::try_from).transpose() else {
+        return fail(2, "--stop-percent 必须在 50..=100 之间\n".to_owned());
+    };
+
+    let any_probe_arg = args.contains_key("probe-enabled")
+        || args.contains_key("probe-vendor")
+        || args.contains_key("probe-interval")
+        || args.contains_key("auto-adjust-ratio")
+        || args.contains_key("use-upstream-grant")
+        || args.contains_key("group-hint");
+
+    let probe_config = if any_probe_arg {
+        let vendor = match get_string(args, "probe-vendor").as_deref() {
+            None | Some("auto") => UpstreamVendor::Auto,
+            Some("newapi") => UpstreamVendor::Newapi,
+            Some("sub2api") => UpstreamVendor::Sub2api,
+            Some("cpr") => UpstreamVendor::Cpr,
+            Some("openai") => UpstreamVendor::Openai,
+            Some(_) => {
+                return fail(
+                    2,
+                    "无效的 --probe-vendor，可选值：auto | newapi | sub2api | cpr | openai\n"
+                        .to_owned(),
+                );
+            }
+        };
+        let Ok(interval_minutes) = get_i32(args, "probe-interval")
+            .map(u32::try_from)
+            .transpose()
+        else {
+            return fail(2, "--probe-interval 必须在 5..=1440 之间\n".to_owned());
+        };
+        let auto_adjust = get_bool(args, "auto-adjust-ratio").unwrap_or(false);
+        let enabled = get_bool(args, "probe-enabled").unwrap_or(auto_adjust);
+        Some(ProbeConfigInput {
+            enabled,
+            vendor,
+            interval_minutes,
+            auto_adjust_limit_by_ratio: auto_adjust,
+            use_upstream_grant_as_base: get_bool(args, "use-upstream-grant").unwrap_or(false),
+            group_hint: get_string(args, "group-hint"),
+        })
+    } else {
+        None
     };
 
     let input = UpdatePolicyInput {
         account_id,
         policy_mode,
         cycle,
-        max_cost_usd: get_string(args, "max-cost-usd"),
+        first_cycle_days,
+        first_reset_at_ms: None,
+        max_amount: get_string(args, "max-amount"),
         max_total_tokens,
         max_requests,
         stop_percent,
+        probe_config,
     };
 
     match engine.update_policy(host, input).await {
@@ -280,13 +398,43 @@ async fn run_sync(
     host: &gateway_plugin_sdk::client::HostClient,
     args: &BTreeMap<String, CommandValue>,
 ) -> CommandResult {
-    let account_id = get_string(args, "account-id");
-    match engine.handle_reconcile(host, account_id.as_deref()).await {
+    let result = match get_string(args, "account-id") {
+        Some(account_id) => engine.reconcile_account(host, &account_id).await,
+        None => {
+            engine
+                .handle_reconcile(
+                    host,
+                    ReconcileOptions {
+                        include_probes: false,
+                        wait_for_lock: true,
+                    },
+                )
+                .await
+        }
+    };
+    match result {
         Ok(report) => match serde_json::to_string_pretty(&report) {
             Ok(json) => ok(format!("{json}\n")),
             Err(_) => fail(1, "结果序列化失败\n".to_owned()),
         },
         Err(fault) => fail(1, format!("同步失败：{}\n", fault.message)),
+    }
+}
+
+async fn run_probe(
+    engine: &QuotaEngine,
+    host: &gateway_plugin_sdk::client::HostClient,
+    args: &BTreeMap<String, CommandValue>,
+) -> CommandResult {
+    let Some(account_id) = get_string(args, "account-id") else {
+        return fail(2, "缺少必填参数 --account-id\n".to_owned());
+    };
+    match engine.probe_account(host, &account_id).await {
+        Ok(view) => match serde_json::to_string_pretty(&view) {
+            Ok(json) => ok(format!("{json}\n")),
+            Err(_) => fail(1, "结果序列化失败\n".to_owned()),
+        },
+        Err(fault) => fail(1, format!("探测失败：{}\n", fault.message)),
     }
 }
 

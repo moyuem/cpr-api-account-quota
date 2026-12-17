@@ -3,8 +3,8 @@
   "publisher": "cpr-community",
   "name": "api-account-quota",
   "displayName": "API 账号额度限制",
-  "version": "0.1.0",
-  "description": "为 API Key 账号提供 USD 费用、Token 与请求数多维额度上限，触顶自动停止调用，并支持在管理页、CLI 及原生账号选项中重置额度",
+  "version": "0.1.1",
+  "description": "为 API Key 账号提供金额、Token 与请求数多维额度上限，支持自定义首周期、触顶自动停用、原生菜单联动重置，以及上游余额与倍率自动探测",
   "license": "Apache-2.0",
   "author": "cpr-community",
   "engines": {
@@ -33,13 +33,13 @@
         "type": "boolean",
         "default": true,
         "title": "达到限额后自动停用原生账号",
-        "description": "触顶时除调度拦截外，同步调用宿主接口停用该 API 账号，避免重启失效或与其他调度插件冲突"
+        "description": "触顶时除调度过滤外，再调用宿主接口停用该原生账号作为兜底（例如其他调度插件先行选号时）。管理员在本周期内手动启用后，插件不会再次自动停用"
       },
       "autoResetOnNativeReenable": {
         "type": "boolean",
-        "default": true,
+        "default": false,
         "title": "原生账号重新启用时自动重置额度",
-        "description": "在宿主「账号管理 -> 更多操作」中点击「启用」或「重置状态」恢复被本插件自动停用的账号时，自动清零本周期额度并恢复调用"
+        "description": "在宿主「账号管理 -> 更多操作」中点击「启用」或「重置状态」恢复被本插件停用且仍处于触顶状态的账号时，自动清零本周期额度。原生启用信号可能来自其他管理操作或自动化，清零不可撤销，默认关闭；关闭时插件只在本周期内停止自动停用该账号，调度过滤仍然生效"
       },
       "enforceOnPinnedSession": {
         "type": "boolean",
@@ -68,52 +68,34 @@
         "minimum": -720,
         "maximum": 840,
         "default": 480,
-        "title": "自动周期时区偏移（分钟）",
-        "description": "每日/每周/每月自动重置边界所使用的时区偏移，UTC+8（北京/上海）为 480，UTC 为 0"
-      },
-      "defaultCycle": {
-        "type": "string",
-        "enum": ["manual", "daily", "weekly", "monthly"],
-        "default": "manual",
-        "title": "全局默认重置周期",
-        "description": "继承全局策略的 API 账号使用的重置周期模式"
-      },
-      "defaultMaxCostUsd": {
-        "type": "string",
-        "default": "",
-        "maxLength": 32,
-        "pattern": "^(|[0-9]+(\\.[0-9]{1,9})?)$",
-        "title": "全局默认金额上限（USD）",
-        "description": "留空或 0 表示默认不限，仅对继承全局策略的 API 账号生效"
-      },
-      "defaultMaxTotalTokens": {
-        "type": "integer",
-        "minimum": 0,
-        "default": 0,
-        "title": "全局默认总 Token 上限",
-        "description": "0 表示默认不限"
-      },
-      "defaultMaxRequests": {
-        "type": "integer",
-        "minimum": 0,
-        "default": 0,
-        "title": "全局默认请求次数上限",
-        "description": "0 表示默认不限"
+        "title": "自然月周期时区偏移（分钟）",
+        "description": "每月（自然月）自动重置边界所使用的时区偏移，UTC+8（北京/上海）为 480，UTC 为 0"
       },
       "unknownCostMode": {
         "type": "string",
-        "enum": ["warn_only", "fallback_per_1m_tokens"],
+        "enum": [
+          "warn_only",
+          "fallback_per_1m_tokens"
+        ],
         "default": "warn_only",
         "title": "无定价请求处理策略",
-        "description": "当账号启用了 USD 上限但上游模型无宿主价目表（cost=unknown）时的处理方式"
+        "description": "当账号启用了金额上限但上游模型无宿主价目表（cost=unknown）时的处理方式"
       },
-      "fallbackUsdPer1MTokens": {
+      "fallbackAmountPer1MTokens": {
         "type": "string",
         "default": "0",
         "maxLength": 32,
         "pattern": "^[0-9]+(\\.[0-9]{1,9})?$",
-        "title": "无定价兜底单价（USD / 1M Tokens）",
+        "title": "无定价兜底单价（每 1M Tokens）",
         "description": "仅在 unknownCostMode=fallback_per_1m_tokens 时按请求总 Token 折算估算费用"
+      },
+      "upstreamProbeIntervalMinutes": {
+        "type": "integer",
+        "minimum": 5,
+        "maximum": 1440,
+        "default": 15,
+        "title": "上游余额/倍率默认探测间隔（分钟）",
+        "description": "开启上游余额或倍率自动探测的账号默认每隔多少分钟查询一次，默认 15 分钟（范围 5-1440）"
       }
     },
     "additionalProperties": false
@@ -128,133 +110,468 @@
   "state": [
     {
       "namespace": "account_quotas",
-      "schemaVersion": 1,
-      "maximumRecords": 2000,
+      "schemaVersion": 3,
+      "maximumRecords": 5000,
       "maximumBytes": 8388608,
-      "maximumValueBytes": 16384,
-      "migratesFrom": [],
+      "maximumValueBytes": 8192,
+      "migratesFrom": [
+        1,
+        2
+      ],
       "schema": {
         "type": "object",
         "required": [
           "schema",
           "accountId",
           "policyMode",
-          "cycleStartedAtMs",
-          "cycleKey",
-          "lastResetAtMs",
-          "lastResetReason",
-          "resetCount",
-          "reconciledUntilMs",
-          "reconciledIdsAtWatermark",
-          "trackedRunningIds",
-          "recentAbsorbedIds",
-          "durableCostUsd",
-          "durableTotalTokens",
-          "durableInputTokens",
-          "durableOutputTokens",
-          "durableRequests",
-          "durableUnknownCostRequests",
-          "pendingEvents",
-          "overflowCostUsd",
-          "overflowTotalTokens",
-          "overflowInputTokens",
-          "overflowOutputTokens",
-          "overflowRequests",
-          "overflowUnknownCostRequests",
-          "overflowMaxCompletedAtMs",
-          "exceeded",
-          "exceededReasons",
-          "autoDisabledByPlugin",
+          "customPolicy",
+          "probeConfig",
+          "cycle",
+          "enforcement",
           "updatedAtMs"
         ],
         "properties": {
-          "schema": { "type": "integer", "const": 1 },
-          "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
-          "policyMode": { "type": "string", "enum": ["inherit_default", "custom", "exempt"] },
+          "schema": {
+            "type": "integer",
+            "const": 3
+          },
+          "accountId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "policyMode": {
+            "type": "string",
+            "enum": [
+              "unlimited",
+              "custom"
+            ]
+          },
           "customPolicy": {
-            "type": ["object", "null"],
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "cycle",
+              "maxAmount",
+              "maxTotalTokens",
+              "maxRequests",
+              "stopPercent"
+            ],
             "properties": {
-              "cycle": { "type": "string", "enum": ["manual", "daily", "weekly", "monthly"] },
-              "maxCostUsd": { "type": ["string", "null"], "maxLength": 32 },
-              "maxTotalTokens": { "type": ["integer", "null"], "minimum": 0 },
-              "maxRequests": { "type": ["integer", "null"], "minimum": 0 },
-              "stopPercent": { "type": ["integer", "null"], "minimum": 50, "maximum": 100 }
+              "cycle": {
+                "type": "string",
+                "enum": [
+                  "manual",
+                  "daily",
+                  "weekly",
+                  "monthly"
+                ]
+              },
+              "maxAmount": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 40,
+                "pattern": "^[0-9]+(\\.[0-9]{1,9})?$"
+              },
+              "maxTotalTokens": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "maxRequests": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "stopPercent": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 50,
+                "maximum": 100
+              }
             },
-            "required": ["cycle"],
             "additionalProperties": false
           },
-          "cycleStartedAtMs": { "type": "integer" },
-          "cycleKey": { "type": "string", "minLength": 1, "maxLength": 64 },
-          "lastResetAtMs": { "type": "integer" },
-          "lastResetReason": {
-            "type": "string",
-            "enum": ["initial", "manual_plugin", "native_reenable", "scheduled_cycle", "cli"]
+          "probeConfig": {
+            "type": "object",
+            "required": [
+              "enabled",
+              "vendor",
+              "intervalMinutes",
+              "autoAdjustLimitByRatio",
+              "useUpstreamGrantAsBase",
+              "groupHint"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "vendor": {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "newapi",
+                  "sub2api",
+                  "cpr",
+                  "openai"
+                ]
+              },
+              "intervalMinutes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 5,
+                "maximum": 1440
+              },
+              "autoAdjustLimitByRatio": {
+                "type": "boolean"
+              },
+              "useUpstreamGrantAsBase": {
+                "type": "boolean"
+              },
+              "groupHint": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64
+              }
+            },
+            "additionalProperties": false
           },
-          "resetCount": { "type": "integer", "minimum": 0 },
-          "reconciledUntilMs": { "type": "integer" },
+          "cycle": {
+            "type": "object",
+            "required": [
+              "cycleKey",
+              "startedAtMs",
+              "nextResetAtMs",
+              "lastResetAtMs",
+              "lastResetReason",
+              "resetCount"
+            ],
+            "properties": {
+              "cycleKey": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "startedAtMs": {
+                "type": "integer"
+              },
+              "nextResetAtMs": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "lastResetAtMs": {
+                "type": "integer"
+              },
+              "lastResetReason": {
+                "type": "string",
+                "enum": [
+                  "initial",
+                  "manual_plugin",
+                  "native_reenable",
+                  "scheduled_cycle",
+                  "cli"
+                ]
+              },
+              "resetCount": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          },
+          "enforcement": {
+            "type": "object",
+            "required": [
+              "autoDisabledByPlugin",
+              "autoDisabledAtMs",
+              "nativeOverrideCycleKey"
+            ],
+            "properties": {
+              "autoDisabledByPlugin": {
+                "type": "boolean"
+              },
+              "autoDisabledAtMs": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "nativeOverrideCycleKey": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64
+              }
+            },
+            "additionalProperties": false
+          },
+          "updatedAtMs": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "namespace": "quota_ledgers",
+      "schemaVersion": 1,
+      "maximumRecords": 5000,
+      "maximumBytes": 16777216,
+      "maximumValueBytes": 40960,
+      "schema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "accountId",
+          "cycleKey",
+          "reconciledUntilMs",
+          "reconciledIdsAtWatermark",
+          "trackedRunningIds",
+          "durable",
+          "updatedAtMs"
+        ],
+        "properties": {
+          "schema": {
+            "type": "integer",
+            "const": 1
+          },
+          "accountId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "cycleKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "reconciledUntilMs": {
+            "type": "integer"
+          },
           "reconciledIdsAtWatermark": {
             "type": "array",
             "maxItems": 128,
-            "items": { "type": "string", "maxLength": 128 }
+            "items": {
+              "type": "string",
+              "maxLength": 128
+            }
           },
           "trackedRunningIds": {
             "type": "array",
             "maxItems": 128,
-            "items": { "type": "string", "maxLength": 128 }
-          },
-          "recentAbsorbedIds": {
-            "type": "array",
-            "maxItems": 128,
-            "items": { "type": "string", "maxLength": 128 }
-          },
-          "durableCostUsd": { "type": "string", "maxLength": 32 },
-          "durableTotalTokens": { "type": "integer", "minimum": 0 },
-          "durableInputTokens": { "type": "integer", "minimum": 0 },
-          "durableOutputTokens": { "type": "integer", "minimum": 0 },
-          "durableRequests": { "type": "integer", "minimum": 0 },
-          "durableUnknownCostRequests": { "type": "integer", "minimum": 0 },
-          "pendingEvents": {
-            "type": "array",
-            "maxItems": 128,
             "items": {
-              "type": "object",
-              "required": [
-                "requestId",
-                "completedAtMs",
-                "costUsd",
-                "totalTokens",
-                "inputTokens",
-                "outputTokens",
-                "unknownCost"
-              ],
-              "properties": {
-                "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
-                "completedAtMs": { "type": "integer" },
-                "costUsd": { "type": "string", "maxLength": 32 },
-                "totalTokens": { "type": "integer", "minimum": 0 },
-                "inputTokens": { "type": "integer", "minimum": 0 },
-                "outputTokens": { "type": "integer", "minimum": 0 },
-                "unknownCost": { "type": "boolean" }
-              },
-              "additionalProperties": false
+              "type": "string",
+              "maxLength": 128
             }
           },
-          "overflowCostUsd": { "type": "string", "maxLength": 32 },
-          "overflowTotalTokens": { "type": "integer", "minimum": 0 },
-          "overflowInputTokens": { "type": "integer", "minimum": 0 },
-          "overflowOutputTokens": { "type": "integer", "minimum": 0 },
-          "overflowRequests": { "type": "integer", "minimum": 0 },
-          "overflowUnknownCostRequests": { "type": "integer", "minimum": 0 },
-          "overflowMaxCompletedAtMs": { "type": "integer" },
-          "exceeded": { "type": "boolean" },
-          "exceededReasons": {
-            "type": "array",
-            "maxItems": 8,
-            "items": { "type": "string", "enum": ["cost_usd", "total_tokens", "requests"] }
+          "durable": {
+            "type": "object",
+            "required": [
+              "amount",
+              "totalTokens",
+              "inputTokens",
+              "outputTokens",
+              "requests",
+              "unknownCostRequests"
+            ],
+            "properties": {
+              "amount": {
+                "type": "string",
+                "maxLength": 40,
+                "pattern": "^[0-9]+(\\.[0-9]{1,9})?$"
+              },
+              "totalTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "inputTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "outputTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "requests": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "unknownCostRequests": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
           },
-          "autoDisabledByPlugin": { "type": "boolean" },
-          "autoDisabledAtMs": { "type": ["integer", "null"] },
-          "updatedAtMs": { "type": "integer" }
+          "updatedAtMs": {
+            "type": "integer"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "namespace": "quota_probes",
+      "schemaVersion": 1,
+      "maximumRecords": 5000,
+      "maximumBytes": 8388608,
+      "maximumValueBytes": 4096,
+      "schema": {
+        "type": "object",
+        "required": [
+          "schema",
+          "accountId",
+          "snapshot",
+          "lastGoodRatio",
+          "lastGoodRatioSource",
+          "lastGoodRatioAtMs"
+        ],
+        "properties": {
+          "schema": {
+            "type": "integer",
+            "const": 1
+          },
+          "accountId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "snapshot": {
+            "type": "object",
+            "required": [
+              "probedAtMs",
+              "status",
+              "detectedVendor",
+              "remainingBalance",
+              "totalGranted",
+              "totalUsed",
+              "unlimitedQuota",
+              "detectedGroup",
+              "detectedRatio",
+              "ratioSource",
+              "message"
+            ],
+            "properties": {
+              "probedAtMs": {
+                "type": "integer"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "ok",
+                  "partial",
+                  "unsupported",
+                  "account_disabled",
+                  "error"
+                ]
+              },
+              "detectedVendor": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 32
+              },
+              "remainingBalance": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 40,
+                "pattern": "^[0-9]+(\\.[0-9]{1,9})?$"
+              },
+              "totalGranted": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 40,
+                "pattern": "^[0-9]+(\\.[0-9]{1,9})?$"
+              },
+              "totalUsed": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 40,
+                "pattern": "^[0-9]+(\\.[0-9]{1,9})?$"
+              },
+              "unlimitedQuota": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "detectedGroup": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 64
+              },
+              "detectedRatio": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 40,
+                "pattern": "^[0-9]+(\\.[0-9]{1,9})?$"
+              },
+              "ratioSource": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 128
+              },
+              "message": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              }
+            },
+            "additionalProperties": false
+          },
+          "lastGoodRatio": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 40,
+            "pattern": "^[0-9]+(\\.[0-9]{1,9})?$"
+          },
+          "lastGoodRatioSource": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128
+          },
+          "lastGoodRatioAtMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
         },
         "additionalProperties": false
       }

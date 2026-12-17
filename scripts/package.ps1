@@ -20,10 +20,11 @@ if (-not $UseZigbuild) {
     throw "On Windows, cross-compiling for '$Target' requires 'cargo-zigbuild' + 'zig' (or run scripts/package.sh inside WSL2/Docker/GitHub Actions)."
 }
 
-$LockArgs = @()
-if (Test-Path "backend/Cargo.lock") {
-    $LockArgs = @("--locked")
+# 锁文件必须随源码提交，构建一律使用 --locked / --frozen-lockfile，保证可复现
+foreach ($Lock in @("backend/Cargo.lock", "frontend/pnpm-lock.yaml")) {
+    if (-not (Test-Path $Lock)) { throw "Missing lockfile '$Lock'; commit it before packaging." }
 }
+$LockArgs = @("--locked")
 
 Write-Host "==> [1/5] Running Rust fmt, clippy, and tests" -ForegroundColor Cyan
 cargo "+$RustToolchain" fmt --manifest-path backend/Cargo.toml --check
@@ -37,11 +38,7 @@ cargo "+$RustToolchain" test --manifest-path backend/Cargo.toml @LockArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> [2/5] Building Vue frontend" -ForegroundColor Cyan
-if (Test-Path "frontend/pnpm-lock.yaml") {
-    pnpm --dir frontend install --frozen-lockfile
-} else {
-    pnpm --dir frontend install
-}
+pnpm --dir frontend install --frozen-lockfile
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 pnpm --dir frontend build

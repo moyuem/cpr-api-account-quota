@@ -5,10 +5,16 @@ use gateway_plugin_sdk::client::{
 };
 
 use crate::{
-    cli, config::PluginConfig, management, manifest::AUTHOR_MANIFEST_BYTES, service::QuotaEngine,
+    cli,
+    config::PluginConfig,
+    engine::{QuotaEngine, ReconcileOptions},
+    management,
+    manifest::AUTHOR_MANIFEST_BYTES,
+    migration,
 };
 
 pub fn plugin_with_config(config: PluginConfig) -> Result<ComposedPlugin, AuthorError> {
+    let tz_offset = config.timezone_offset_minutes;
     let engine = Arc::new(QuotaEngine::new(config));
 
     let scheduler_engine = Arc::clone(&engine);
@@ -35,9 +41,14 @@ pub fn plugin_with_config(config: PluginConfig) -> Result<ComposedPlugin, Author
         .on(methods::RECONCILE, move |call| {
             let engine = Arc::clone(&maintenance_engine);
             async move {
-                let _ = engine.handle_reconcile(&call.host, None).await?;
+                engine
+                    .handle_reconcile(&call.host, ReconcileOptions::MAINTENANCE)
+                    .await?;
                 Ok(TypedReply::new(Empty {}))
             }
+        })?
+        .on(methods::STATE_MIGRATE, move |call| async move {
+            migration::handle_state_migrate(call, tz_offset).await
         })?
         .management(management::registration(), move |call| {
             let engine = Arc::clone(&management_engine);

@@ -11,7 +11,7 @@ defineProps<{
     <div class="aq-card summary-item">
       <div class="summary-label">API 账号总数</div>
       <div class="summary-value">{{ summary.totalApiAccounts }}</div>
-      <div class="summary-hint">已生效限额 {{ summary.enforcedAccounts }} · 豁免 {{ summary.exemptAccounts }}</div>
+      <div class="summary-hint">自定义限额 {{ summary.enforcedAccounts }} · 不限额 {{ summary.unlimitedAccounts }}</div>
     </div>
 
     <div class="aq-card summary-item">
@@ -31,7 +31,7 @@ defineProps<{
       <div class="summary-value" :class="summary.unknownCostRequests > 0 ? 'summary-warning' : ''">
         {{ summary.unknownCostRequests }}
       </div>
-      <div class="summary-hint">本周期上游/宿主未返回 USD 费用</div>
+      <div class="summary-hint">本周期上游/宿主未返回费用</div>
     </div>
   </section>
 </template>

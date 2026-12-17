@@ -24,11 +24,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = PluginConfig::from_handshake_value(&session.handshake().configuration)
         .map_err(|_| SessionError::Configuration)?;
 
-    // 维护对账扫描可能覆盖大量 API 账号；观察事件在触顶时会发起状态写库与停用分派
+    // - Scheduling：调度只读内存快照，显式声明默认的 2 秒，冷启动加载另有 0.8 秒总时限
+    // - Observation：越过阈值时需复核账号、停用分派（10 秒超时）并写入标记，须大于分派超时
+    // - Maintenance：全量对账；单个账号探测限时 40 秒、每轮最多 3 个
+    // - Management / CommandLine：管理页全量同步不含探测；CLI 全量同步可能覆盖大量账号
     session.set_call_budgets(CallBudgets::from([
+        (Stage::Scheduling, 2_000),
+        (Stage::Observation, 20_000),
         (Stage::Maintenance, 300_000),
-        (Stage::Management, 60_000),
-        (Stage::Observation, 5_000),
+        (Stage::Management, 120_000),
+        (Stage::CommandLine, 300_000),
     ]))?;
 
     session.run(plugin_with_config(config)?).await?;

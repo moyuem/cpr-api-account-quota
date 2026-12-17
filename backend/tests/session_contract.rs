@@ -1,13 +1,19 @@
+//! 通过公开 SDK 会话与模拟宿主回调验证插件合同与端到端行为
+
 use std::collections::BTreeMap;
 
-use cpr_api_account_quota::{PLUGIN_ID, config::PluginConfig, manifest, plugin_with_config};
+use cpr_api_account_quota::{
+    PLUGIN_ID, config::PluginConfig, engine::now_utc_ms, manifest, plugin_with_config,
+};
 use gateway_plugin_sdk::{
     CallContext, ErrorCode, Frame, Handshake, Message, PROTOCOL_VERSION, PluginFault, SendState,
     Stage,
     call::{
         host::{
-            self, AuthGetRequest, AuthListResult, AuthRuntimeAccount, LogResult, StateGetRequest,
-            StateGetResult, StatePutRequest, StatePutResult, StateRecord,
+            self, AccountHttpRequest, AuthCredential, AuthGetRequest, AuthListResult,
+            AuthRuntimeAccount, CredentialFacts, HttpResponse as ManagedHttpResponse, LogResult,
+            StateGetRequest, StateGetResult, StateMigrationRecord, StateMigrationRequest,
+            StateMigrationResult, StatePutRequest, StatePutResult, StateRecord,
         },
         management::{
             CommandInvocation, CommandRegistration, CommandResult, CommandValue,
@@ -23,26 +29,50 @@ use gateway_plugin_sdk::{
             AccountScheduleRole,
         },
         registration::Registration,
-        services::usage::{RECORDS_SCAN, UsageReadBatch, UsageReadObservation, UsageReadOpened},
+        services::{
+            self as services_wire,
+            usage::{
+                RECORDS_SCAN, ScanUsageRecords, UsageCost, UsageCostSource, UsageCount,
+                UsageOutcome, UsageReadBatch, UsageReadItem, UsageReadObservation, UsageReadOpened,
+                UsageRecord, UsageRecordData, UsageRecordFact, UsageTokens,
+            },
+        },
     },
     client::{PluginSession, SessionConfig, read_frame, write_frame},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{ReadHalf, WriteHalf};
+
+const POLICY_NS: &str = "account_quotas";
+const LEDGER_NS: &str = "quota_ledgers";
 
 struct MockHost {
     reader: ReadHalf<tokio::io::DuplexStream>,
     writer: WriteHalf<tokio::io::DuplexStream>,
     next_call_id: u64,
+    next_stream_id: u64,
     accounts: BTreeMap<String, AuthRuntimeAccount>,
+    credentials: BTreeMap<String, (String, String)>,
+    http_mocks: BTreeMap<String, (u16, Vec<u8>)>,
+    http_streams: BTreeMap<String, Vec<u8>>,
     state: BTreeMap<(String, String), (Value, u64)>,
+    state_puts: Vec<(String, String)>,
+    usage_records: Vec<UsageRecordFact>,
+    scans: Vec<Option<String>>,
     batch_updates: Vec<(Vec<String>, bool)>,
     logs: Vec<String>,
 }
 
 impl MockHost {
     async fn start(config: PluginConfig) -> (Self, tokio::task::JoinHandle<()>) {
-        let (host_stream, plugin_stream) = tokio::io::duplex(256 * 1024);
+        Self::start_with_state(config, BTreeMap::new()).await
+    }
+
+    async fn start_with_state(
+        config: PluginConfig,
+        state: BTreeMap<(String, String), (Value, u64)>,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (host_stream, plugin_stream) = tokio::io::duplex(1024 * 1024);
         let (host_read, host_write) = tokio::io::split(host_stream);
         let (plugin_read, plugin_write) = tokio::io::split(plugin_stream);
 
@@ -62,8 +92,15 @@ impl MockHost {
             reader: host_read,
             writer: host_write,
             next_call_id: 1,
+            next_stream_id: 1,
             accounts: BTreeMap::new(),
-            state: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+            http_mocks: BTreeMap::new(),
+            http_streams: BTreeMap::new(),
+            state,
+            state_puts: Vec::new(),
+            usage_records: Vec::new(),
+            scans: Vec::new(),
             batch_updates: Vec::new(),
             logs: Vec::new(),
         };
@@ -83,7 +120,6 @@ impl MockHost {
         write_frame(&mut host.writer, &hello).await.unwrap();
         let ready = read_frame(&mut host.reader).await.unwrap();
         assert!(matches!(ready.message, Message::Ready { .. }));
-
         (host, plugin_task)
     }
 
@@ -107,6 +143,22 @@ impl MockHost {
                 next_refresh_at_ms: None,
             },
         );
+        if auth_kind == "api_key" {
+            self.credentials.insert(
+                id.to_owned(),
+                (
+                    "https://relay.example.com/v1".to_owned(),
+                    "sk-test-fixture".to_owned(),
+                ),
+            );
+        }
+    }
+
+    fn puts_in(&self, namespace: &str) -> usize {
+        self.state_puts
+            .iter()
+            .filter(|(ns, _)| ns == namespace)
+            .count()
     }
 
     async fn call(
@@ -116,6 +168,19 @@ impl MockHost {
         params: Value,
         payload: Vec<u8>,
     ) -> (Value, Vec<u8>) {
+        match self.try_call(method, stage, params, payload).await {
+            Ok(reply) => reply,
+            Err(error) => panic!("unexpected plugin error for {method}: {error:?}"),
+        }
+    }
+
+    async fn try_call(
+        &mut self,
+        method: &str,
+        stage: Stage,
+        params: Value,
+        payload: Vec<u8>,
+    ) -> Result<(Value, Vec<u8>), PluginFault> {
         let id = self.next_call_id;
         self.next_call_id += 2;
         let frame = Frame {
@@ -129,7 +194,12 @@ impl MockHost {
                     generation: 1,
                     incarnation: "inc_1".to_owned(),
                     stage,
-                    timeout_ms: 2_000,
+                    // 不得超过会话预算：调度与观察阶段默认 2 秒
+                    timeout_ms: if matches!(stage, Stage::Scheduling | Stage::Observation) {
+                        2_000
+                    } else {
+                        5_000
+                    },
                     resource_stream: false,
                     resource_scope_id: format!("scope_{id}"),
                     request_id: None,
@@ -150,14 +220,12 @@ impl MockHost {
                     id: reply_id,
                     result,
                 } if reply_id == id => {
-                    return (result, incoming.payload);
+                    return Ok((result, incoming.payload));
                 }
                 Message::Error {
                     id: reply_id,
                     error,
-                } if reply_id == id => {
-                    panic!("unexpected plugin error for {method}: {error:?}");
-                }
+                } if reply_id == id => return Err(error),
                 Message::Callback {
                     id: cb_id,
                     method: cb_method,
@@ -181,48 +249,58 @@ impl MockHost {
         }
     }
 
+    fn ok(cb_id: u64, result: Value, payload: Vec<u8>) -> Frame {
+        Frame {
+            message: Message::Result { id: cb_id, result },
+            payload,
+        }
+    }
+
+    fn err(cb_id: u64, code: ErrorCode, message: &str) -> Frame {
+        Frame::control(Message::Error {
+            id: cb_id,
+            error: PluginFault::new(code, message),
+        })
+    }
+
     async fn handle_callback(&mut self, cb_id: u64, method: &str, params: Value, payload: Vec<u8>) {
         let reply = match method {
             host::STATE_GET => {
                 let req: StateGetRequest = serde_json::from_value(params).unwrap();
+                let schema_version = if req.namespace == POLICY_NS { 3 } else { 1 };
                 let record = self
                     .state
                     .get(&(req.namespace, req.key))
                     .map(|(value, version)| StateRecord {
                         value: value.clone(),
                         version: *version,
-                        schema_version: 1,
+                        schema_version,
                     });
-                Frame {
-                    message: Message::Result {
-                        id: cb_id,
-                        result: serde_json::to_value(StateGetResult { record }).unwrap(),
-                    },
-                    payload: Vec::new(),
-                }
+                Self::ok(
+                    cb_id,
+                    serde_json::to_value(StateGetResult { record }).unwrap(),
+                    Vec::new(),
+                )
             }
             host::STATE_PUT => {
                 let req: StatePutRequest = serde_json::from_value(params).unwrap();
-                let key = (req.namespace, req.key);
+                assert_state_matches_schema(&req.namespace, &req.value);
+                let key = (req.namespace.clone(), req.key.clone());
                 let current_version = self.state.get(&key).map(|(_, v)| *v);
-                if current_version != req.expected_version {
-                    Frame::control(Message::Error {
-                        id: cb_id,
-                        error: PluginFault::new(ErrorCode::Conflict, "version mismatch"),
-                    })
-                } else {
+                if current_version == req.expected_version {
                     let next_version = current_version.unwrap_or(0) + 1;
                     self.state.insert(key, (req.value, next_version));
-                    Frame {
-                        message: Message::Result {
-                            id: cb_id,
-                            result: serde_json::to_value(StatePutResult {
-                                version: next_version,
-                            })
-                            .unwrap(),
-                        },
-                        payload: Vec::new(),
-                    }
+                    self.state_puts.push((req.namespace, req.key));
+                    Self::ok(
+                        cb_id,
+                        serde_json::to_value(StatePutResult {
+                            version: next_version,
+                        })
+                        .unwrap(),
+                        Vec::new(),
+                    )
+                } else {
+                    Self::err(cb_id, ErrorCode::Conflict, "version mismatch")
                 }
             }
             host::AUTH_LIST => {
@@ -230,29 +308,82 @@ impl MockHost {
                     accounts: self.accounts.values().cloned().collect(),
                     next_cursor: None,
                 };
-                Frame {
-                    message: Message::Result {
-                        id: cb_id,
-                        result: json!({}),
-                    },
-                    payload: serde_json::to_vec(&list).unwrap(),
-                }
+                Self::ok(cb_id, json!({}), serde_json::to_vec(&list).unwrap())
             }
             host::AUTH_GET_RUNTIME => {
                 let req: AuthGetRequest = serde_json::from_slice(&payload).unwrap();
                 match self.accounts.get(&req.account_id) {
-                    Some(account) => Frame {
-                        message: Message::Result {
-                            id: cb_id,
-                            result: json!({}),
-                        },
-                        payload: serde_json::to_vec(account).unwrap(),
-                    },
-                    None => Frame::control(Message::Error {
-                        id: cb_id,
-                        error: PluginFault::new(ErrorCode::Rejected, "not found"),
-                    }),
+                    Some(account) => {
+                        Self::ok(cb_id, json!({}), serde_json::to_vec(account).unwrap())
+                    }
+                    None => Self::err(cb_id, ErrorCode::Rejected, "not found"),
                 }
+            }
+            host::AUTH_GET => {
+                let req: AuthGetRequest = serde_json::from_slice(&payload).unwrap();
+                match (
+                    self.accounts.get(&req.account_id),
+                    self.credentials.get(&req.account_id),
+                ) {
+                    (Some(account), Some((base_url, api_key))) => {
+                        let mut material = Map::new();
+                        material.insert("schema_version".into(), json!(2));
+                        material.insert("base_url".into(), json!(base_url));
+                        material.insert("api_key".into(), json!(api_key));
+                        let cred = AuthCredential {
+                            account_id: account.account_id.clone(),
+                            provider_id: account.provider_id.clone(),
+                            credential_revision: account.credential_revision,
+                            facts: CredentialFacts {
+                                name: account.name.clone(),
+                                authentication_kind: account.authentication_kind.clone(),
+                                material,
+                                email: account.email.clone(),
+                                upstream_user_id: None,
+                                upstream_account_id: None,
+                                plan_type: None,
+                                has_refresh_token: false,
+                                access_token_expires_at_ms: None,
+                                next_refresh_at_ms: None,
+                            },
+                        };
+                        Self::ok(cb_id, json!({}), serde_json::to_vec(&cred).unwrap())
+                    }
+                    _ => Self::err(cb_id, ErrorCode::Rejected, "not found"),
+                }
+            }
+            host::ACCOUNT_HTTP => {
+                let req: AccountHttpRequest = serde_json::from_value(params).unwrap();
+                let (status, body) = self
+                    .http_mocks
+                    .get(&req.request.url)
+                    .cloned()
+                    .unwrap_or_else(|| (404, b"{}".to_vec()));
+                let stream_id = format!("http_stream_{}", self.next_stream_id);
+                self.next_stream_id += 1;
+                self.http_streams.insert(stream_id.clone(), body);
+                let resp = ManagedHttpResponse {
+                    status,
+                    http_version: "HTTP/1.1".to_owned(),
+                    headers: vec![("content-type".to_owned(), b"application/json".to_vec())],
+                    stream: Some(stream_id),
+                    trailers: Vec::new(),
+                };
+                Self::ok(cb_id, serde_json::to_value(resp).unwrap(), Vec::new())
+            }
+            host::HTTP_STREAM_READ => {
+                let stream_id = params["stream"].as_str().unwrap().to_owned();
+                match self.http_streams.remove(&stream_id) {
+                    Some(bytes) if !bytes.is_empty() => {
+                        Self::ok(cb_id, json!({ "eof": false, "trailers": [] }), bytes)
+                    }
+                    _ => Self::ok(cb_id, json!({ "eof": true, "trailers": [] }), Vec::new()),
+                }
+            }
+            host::HTTP_STREAM_CLOSE => {
+                let stream_id = params["stream"].as_str().unwrap();
+                self.http_streams.remove(stream_id);
+                Self::ok(cb_id, json!({}), Vec::new())
             }
             wire_http::DISPATCH_METHOD => {
                 let req: wire_http::Request = serde_json::from_value(params).unwrap();
@@ -280,15 +411,26 @@ impl MockHost {
                     response: None,
                     session: false,
                 };
-                Frame {
-                    message: Message::Result {
-                        id: cb_id,
-                        result: serde_json::to_value(response).unwrap(),
-                    },
-                    payload: Vec::new(),
-                }
+                Self::ok(cb_id, serde_json::to_value(response).unwrap(), Vec::new())
             }
             RECORDS_SCAN => {
+                let req: ScanUsageRecords = serde_json::from_slice(&payload).unwrap();
+                let filter = req.filter.records;
+                self.scans.push(filter.account_ref.clone());
+                let items = self
+                    .usage_records
+                    .iter()
+                    .filter(|f| {
+                        f.data.started_at_ms >= filter.start_ms
+                            && f.data.started_at_ms < filter.end_ms
+                            && filter
+                                .account_ref
+                                .as_ref()
+                                .is_none_or(|a| f.data.account_ref.as_ref() == Some(a))
+                    })
+                    .cloned()
+                    .map(|f| UsageReadItem::Record(Box::new(f)))
+                    .collect();
                 let opened = UsageReadOpened {
                     reader: None,
                     batch: UsageReadBatch {
@@ -297,33 +439,132 @@ impl MockHost {
                             analytics: None,
                             total_groups: None,
                         },
-                        items: Vec::new(),
+                        items,
                         complete: true,
                     },
                 };
-                Frame {
-                    message: Message::Result {
-                        id: cb_id,
-                        result: json!({}),
-                    },
-                    payload: serde_json::to_vec(&opened).unwrap(),
-                }
+                Self::ok(cb_id, json!({}), serde_json::to_vec(&opened).unwrap())
+            }
+            services_wire::CALL_METHOD => {
+                assert_eq!(params["operation"], "usage.records.get");
+                let id = params["input"]["id"].as_str().unwrap();
+                let response: services_wire::Response =
+                    match self.usage_records.iter().find(|f| f.id == id) {
+                        Some(f) => Ok(serde_json::to_value(UsageRecord {
+                            id: f.id.clone(),
+                            data: f.data.clone(),
+                            billing_snapshot: None,
+                            provider_observation: None,
+                        })
+                        .unwrap()),
+                        None => Err(services_wire::ServiceError {
+                            kind: "not_found".into(),
+                            message: "not found".into(),
+                            details: None,
+                        }),
+                    };
+                Self::ok(cb_id, serde_json::to_value(response).unwrap(), Vec::new())
             }
             host::LOG => {
                 if let Some(ev) = params.get("event").and_then(Value::as_str) {
                     self.logs.push(ev.to_owned());
                 }
-                Frame {
-                    message: Message::Result {
-                        id: cb_id,
-                        result: serde_json::to_value(LogResult { recorded: true }).unwrap(),
-                    },
-                    payload: Vec::new(),
-                }
+                Self::ok(
+                    cb_id,
+                    serde_json::to_value(LogResult { recorded: true }).unwrap(),
+                    Vec::new(),
+                )
             }
             other => panic!("unhandled mock host callback: {other}"),
         };
         write_frame(&mut self.writer, &reply).await.unwrap();
+    }
+
+    async fn management(&mut self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let (res, bytes) = self
+            .call(
+                "management.handle",
+                Stage::Management,
+                serde_json::to_value(ManagementRequest {
+                    method: method.into(),
+                    path: path.into(),
+                    query: String::new(),
+                    content_type: body.as_ref().map(|_| "application/json".into()),
+                    headers: Vec::new(),
+                })
+                .unwrap(),
+                body.map(|b| serde_json::to_vec(&b).unwrap())
+                    .unwrap_or_default(),
+            )
+            .await;
+        let resp: ManagementResponse = serde_json::from_value(res).unwrap();
+        (
+            resp.status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn observe(&mut self, completed: RequestCompleted) {
+        self.call(
+            "observer.observe",
+            Stage::Observation,
+            serde_json::to_value(Event::RequestCompleted(Box::new(completed))).unwrap(),
+            Vec::new(),
+        )
+        .await;
+    }
+
+    async fn schedule(&mut self, ids: &[&str]) -> AccountScheduleDecision {
+        let (res, _) = self
+            .call(
+                "policy.schedule_account",
+                Stage::Scheduling,
+                serde_json::to_value(sample_schedule_req(ids)).unwrap(),
+                Vec::new(),
+            )
+            .await;
+        serde_json::from_value(res).unwrap()
+    }
+
+    async fn reconcile(&mut self) {
+        self.call(
+            "plugin.reconcile",
+            Stage::Maintenance,
+            json!({}),
+            Vec::new(),
+        )
+        .await;
+    }
+
+    async fn cli(&mut self, name: &str, args: &[(&str, CommandValue)]) -> CommandResult {
+        let (_, bytes) = self
+            .call(
+                "command_line.execute",
+                Stage::CommandLine,
+                json!({}),
+                serde_json::to_vec(&CommandInvocation {
+                    name: name.into(),
+                    arguments: args
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                        .collect(),
+                })
+                .unwrap(),
+            )
+            .await;
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn account_view(&mut self, account_id: &str) -> Value {
+        let (status, overview) = self.management("GET", "api/overview", None).await;
+        assert_eq!(status, 200);
+        overview["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["accountId"] == account_id)
+            .cloned()
+            .unwrap()
     }
 
     async fn shutdown(mut self, task: tokio::task::JoinHandle<()>) {
@@ -333,38 +574,38 @@ impl MockHost {
 }
 
 #[test]
-fn author_manifest_and_default_config_are_valid() {
+fn author_manifest_and_default_config_are_single_sourced() {
     let parsed = manifest().expect("plugin.json must pass SDK manifest normalization");
     assert_eq!(parsed.plugin_id().unwrap(), PLUGIN_ID);
     assert!(parsed.package.is_none());
-    assert_eq!(parsed.state.len(), 1);
-    assert_eq!(parsed.state[0].namespace, "account_quotas");
+    let namespaces: Vec<_> = parsed.state.iter().map(|s| s.namespace.as_str()).collect();
+    assert_eq!(namespaces, vec![POLICY_NS, LEDGER_NS, "quota_probes"]);
+    assert_eq!(parsed.state[0].schema_version, 3);
+    assert_eq!(parsed.state[0].migrates_from, vec![1, 2]);
 
-    // 验证配置 schema 的默认值都能被 PluginConfig 正常解析
     let raw: Value =
         serde_json::from_slice(cpr_api_account_quota::manifest::AUTHOR_MANIFEST_BYTES).unwrap();
-    let mut defaults = serde_json::Map::new();
+    let mut defaults = Map::new();
     for (key, prop) in raw["configurationSchema"]["properties"]
         .as_object()
         .unwrap()
     {
-        if let Some(def) = prop.get("default") {
-            defaults.insert(key.clone(), def.clone());
-        }
+        defaults.insert(key.clone(), prop["default"].clone());
     }
-    let config = PluginConfig::from_handshake_value(&Value::Object(defaults))
+    let from_schema = PluginConfig::from_handshake_value(&Value::Object(defaults))
         .expect("schema defaults must parse cleanly");
-    assert!(config.auto_disable_on_limit);
-    assert!(config.auto_reset_on_native_reenable);
+    assert_eq!(from_schema, PluginConfig::default());
+    assert!(!from_schema.auto_reset_on_native_reenable);
 }
 
 #[tokio::test]
-async fn end_to_end_quota_limit_auto_disable_and_reset_flows() {
+async fn end_to_end_quota_lifecycle() {
     let (mut host, task) = MockHost::start(PluginConfig::default()).await;
     host.insert_account("acct_api_1", "openai", "api_key", true);
     host.insert_account("acct_oauth_1", "openai", "oauth", true);
+    mock_newapi_upstream(&mut host);
 
-    // 1. 注册检查
+    // 1. 注册
     let (reg_res, _) = host
         .call(
             "plugin.register",
@@ -375,8 +616,7 @@ async fn end_to_end_quota_limit_auto_disable_and_reset_flows() {
         .await;
     let reg: Registration = serde_json::from_value(reg_res).unwrap();
     assert_eq!(reg.contributes, manifest().unwrap().contributes);
-
-    let (_, mgmt_reg_bytes) = host
+    let (_, mgmt_bytes) = host
         .call(
             "management.register",
             Stage::Registration,
@@ -384,11 +624,9 @@ async fn end_to_end_quota_limit_auto_disable_and_reset_flows() {
             Vec::new(),
         )
         .await;
-    let mgmt_reg: ManagementRegistration = serde_json::from_slice(&mgmt_reg_bytes).unwrap();
-    assert_eq!(mgmt_reg.pages.len(), 1);
-    assert_eq!(mgmt_reg.routes.len(), 5);
-
-    let (_, cli_reg_bytes) = host
+    let mgmt: ManagementRegistration = serde_json::from_slice(&mgmt_bytes).unwrap();
+    assert_eq!(mgmt.routes.len(), 6);
+    let (_, cli_bytes) = host
         .call(
             "command_line.register",
             Stage::Registration,
@@ -396,235 +634,478 @@ async fn end_to_end_quota_limit_auto_disable_and_reset_flows() {
             Vec::new(),
         )
         .await;
-    let cli_reg: CommandRegistration = serde_json::from_slice(&cli_reg_bytes).unwrap();
-    assert_eq!(cli_reg.commands.len(), 4);
+    let cli: CommandRegistration = serde_json::from_slice(&cli_bytes).unwrap();
+    assert_eq!(cli.commands.len(), 5);
 
-    // 2. 管理路由为 API 账号配置 $1.00 限额
-    let policy_payload = serde_json::to_vec(&json!({
-        "accountId": "acct_api_1",
-        "policyMode": "custom",
-        "cycle": "manual",
-        "maxCostUsd": "1.0"
-    }))
-    .unwrap();
-    let (res, body) = host
-        .call(
-            "management.handle",
-            Stage::Management,
-            serde_json::to_value(ManagementRequest {
-                method: "POST".into(),
-                path: "api/accounts/policy".into(),
-                query: String::new(),
-                content_type: Some("application/json".into()),
-                headers: Vec::new(),
-            })
-            .unwrap(),
-            policy_payload,
+    // 2. 设置策略：每周 + 首周期 4 天 + 基准 10 + 自动倍率（vip=0.5 → 生效 20）
+    let (status, body) = host
+        .management(
+            "POST",
+            "api/accounts/policy",
+            Some(json!({
+                "accountId": "acct_api_1",
+                "policyMode": "custom",
+                "cycle": "weekly",
+                "firstCycleDays": 4,
+                "maxAmount": "10",
+                "probeConfig": { "enabled": true, "vendor": "auto", "autoAdjustLimitByRatio": true }
+            })),
         )
         .await;
-    let mgmt_resp: ManagementResponse = serde_json::from_value(res).unwrap();
-    assert_eq!(mgmt_resp.status, 200);
-    let body_json: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body_json["account"]["policyMode"], "custom");
+    assert_eq!(status, 200, "{body}");
+    let account = &body["account"];
+    assert_eq!(account["effectivePolicy"]["maxAmount"], "20");
+    assert_eq!(account["effectivePolicy"]["baseAmount"], "10");
+    assert_eq!(account["customPolicy"]["maxAmount"], "10");
+    assert_eq!(account["probeSnapshot"]["detectedRatio"], "0.5");
+    assert_eq!(account["probeSnapshot"]["adjustedLimitAmount"], "20");
+    let start = account["cycleStartedAtMs"].as_i64().unwrap();
+    assert_eq!(
+        account["nextResetAtMs"].as_i64().unwrap() - start,
+        4 * 86_400_000
+    );
+    // 策略记录只保存用户输入
+    let stored = &host.state[&(POLICY_NS.to_owned(), "acct_api_1".to_owned())].0;
+    assert_eq!(stored["customPolicy"]["maxAmount"], "10");
 
-    // 3. 收到 $0.60 请求完成事件 -> 尚未触顶，调度放行
-    let now_ms = cpr_api_account_quota::service::now_utc_ms() as u64 + 100;
-    let _ = host
-        .call(
-            "observer.observe",
-            Stage::Observation,
-            serde_json::to_value(Event::RequestCompleted(Box::new(sample_completed(
-                "req_1",
-                "acct_api_1",
-                now_ms,
-                "0.60",
-                1000,
-            ))))
-            .unwrap(),
-            Vec::new(),
-        )
+    // 3. 实时累计 15：不写账本，调度放行
+    let ledger_puts_before = host.puts_in(LEDGER_NS);
+    let t0 = u64::try_from(now_utc_ms()).unwrap() + 50;
+    host.observe(sample_completed("req_1", "acct_api_1", t0, "15", 1000))
         .await;
+    assert_eq!(
+        host.puts_in(LEDGER_NS),
+        ledger_puts_before,
+        "observer must not write ledger"
+    );
+    assert_eq!(
+        host.schedule(&["acct_api_1", "acct_oauth_1"]).await,
+        AccountScheduleDecision::Delegate
+    );
 
-    let (sched_res, _) = host
-        .call(
-            "policy.schedule_account",
-            Stage::Scheduling,
-            serde_json::to_value(sample_schedule_req(&["acct_api_1", "acct_oauth_1"])).unwrap(),
-            Vec::new(),
-        )
-        .await;
-    let decision: AccountScheduleDecision = serde_json::from_value(sched_res).unwrap();
-    assert_eq!(decision, AccountScheduleDecision::Delegate);
-    assert!(host.accounts["acct_api_1"].enabled);
-
-    // 4. 再收到 $0.50 请求 -> 累计 $1.10 >= $1.00，触发双保险：原生停用 + 调度过滤
-    let _ = host
-        .call(
-            "observer.observe",
-            Stage::Observation,
-            serde_json::to_value(Event::RequestCompleted(Box::new(sample_completed(
-                "req_2",
-                "acct_api_1",
-                now_ms + 10,
-                "0.50",
-                800,
-            ))))
-            .unwrap(),
-            Vec::new(),
-        )
+    // 4. 再累计 6（21 ≥ 20）：停用原生账号 + 调度过滤
+    host.observe(sample_completed("req_2", "acct_api_1", t0 + 10, "6", 800))
         .await;
     assert!(!host.accounts["acct_api_1"].enabled);
     assert_eq!(
         host.batch_updates.last(),
         Some(&(vec!["acct_api_1".to_owned()], false))
     );
-
-    let (sched_res2, _) = host
-        .call(
-            "policy.schedule_account",
-            Stage::Scheduling,
-            serde_json::to_value(sample_schedule_req(&["acct_api_1", "acct_oauth_1"])).unwrap(),
-            Vec::new(),
-        )
-        .await;
-    let decision2: AccountScheduleDecision = serde_json::from_value(sched_res2).unwrap();
     assert_eq!(
-        decision2,
+        host.schedule(&["acct_api_1", "acct_oauth_1"]).await,
         AccountScheduleDecision::DelegateFiltered {
-            exclude_account_ids: vec!["acct_api_1".to_owned()],
+            exclude_account_ids: vec!["acct_api_1".into()]
         }
     );
 
-    // 5. CLI 重置额度并同步重新启用账号
-    let (_, cli_bytes) = host
-        .call(
-            "command_line.execute",
-            Stage::CommandLine,
-            json!({}),
-            serde_json::to_vec(&CommandInvocation {
-                name: "reset".into(),
-                arguments: BTreeMap::from([
-                    (
-                        "account-id".into(),
-                        CommandValue::String("acct_api_1".into()),
-                    ),
-                    ("reenable".into(), CommandValue::Bool(true)),
-                ]),
-            })
-            .unwrap(),
+    // 5. 总览只读：不写任何状态
+    let puts_before = host.state_puts.len();
+    let view = host.account_view("acct_api_1").await;
+    assert_eq!(
+        host.state_puts.len(),
+        puts_before,
+        "overview must be read-only"
+    );
+    assert_eq!(view["usedAmount"], "21");
+    assert_eq!(view["livePendingEvents"], 2);
+
+    // 6. 对账吸收权威记录：总量不重复计入，实时增量移交给账本
+    let started = start + 1;
+    host.usage_records = vec![
+        usage_fact(
+            "req_1",
+            "acct_api_1",
+            started,
+            Some(started + 10),
+            "15",
+            UsageOutcome::Succeeded,
+        ),
+        usage_fact(
+            "req_2",
+            "acct_api_1",
+            started + 1,
+            Some(started + 11),
+            "6",
+            UsageOutcome::Succeeded,
+        ),
+        usage_fact(
+            "req_other",
+            "acct_oauth_1",
+            started,
+            Some(started + 5),
+            "99",
+            UsageOutcome::Succeeded,
+        ),
+    ];
+    tokio::time::sleep(std::time::Duration::from_millis(3_100)).await;
+    host.reconcile().await;
+    assert_eq!(host.scans, vec![None], "recent accounts share one scan");
+    let view = host.account_view("acct_api_1").await;
+    assert_eq!(view["usedAmount"], "21");
+    assert_eq!(view["usedRequests"], 2);
+    assert_eq!(view["livePendingEvents"], 0);
+    let ledger = &host.state[&(LEDGER_NS.to_owned(), "acct_api_1".to_owned())].0;
+    assert_eq!(ledger["durable"]["amount"], "21");
+    // 再次对账幂等
+    host.reconcile().await;
+    assert_eq!(host.account_view("acct_api_1").await["usedAmount"], "21");
+
+    // 7. CLI 重置并重新启用
+    let res = host
+        .cli(
+            "reset",
+            &[("account-id", CommandValue::String("acct_api_1".into()))],
         )
         .await;
-    let cli_res: CommandResult = serde_json::from_slice(&cli_bytes).unwrap();
-    assert_eq!(cli_res.exit_code, 0);
+    assert_eq!(res.exit_code, 0, "{}", res.stderr);
     assert!(host.accounts["acct_api_1"].enabled);
+    let view = host.account_view("acct_api_1").await;
+    assert_eq!(view["usedAmount"], "0");
+    assert_eq!(view["autoDisabledByPlugin"], false);
 
-    // 重置后调度立即恢复放行
-    let (sched_res3, _) = host
-        .call(
-            "policy.schedule_account",
-            Stage::Scheduling,
-            serde_json::to_value(sample_schedule_req(&["acct_api_1", "acct_oauth_1"])).unwrap(),
-            Vec::new(),
-        )
-        .await;
-    let decision3: AccountScheduleDecision = serde_json::from_value(sched_res3).unwrap();
-    assert_eq!(decision3, AccountScheduleDecision::Delegate);
-
-    // 6. 验证 OAuth 账号会被管理策略接口拒绝
-    let oauth_payload = serde_json::to_vec(&json!({
-        "accountId": "acct_oauth_1",
-        "policyMode": "custom",
-        "cycle": "manual",
-        "maxCostUsd": "5.0"
-    }))
-    .unwrap();
-    let (oauth_res, _) = host
-        .call(
-            "management.handle",
-            Stage::Management,
-            serde_json::to_value(ManagementRequest {
-                method: "POST".into(),
-                path: "api/accounts/policy".into(),
-                query: String::new(),
-                content_type: Some("application/json".into()),
-                headers: Vec::new(),
-            })
-            .unwrap(),
-            oauth_payload,
-        )
-        .await;
-    let oauth_mgmt: ManagementResponse = serde_json::from_value(oauth_res).unwrap();
-    assert_eq!(oauth_mgmt.status, 400);
-
-    // 7. 再次触顶后，模拟管理员在原生「账号管理 -> 更多操作」点「启用/重置状态」，由 reconcile 自动清零额度
-    let now_ms2 = cpr_api_account_quota::service::now_utc_ms() as u64 + 100;
-    let _ = host
-        .call(
-            "observer.observe",
-            Stage::Observation,
-            serde_json::to_value(Event::RequestCompleted(Box::new(sample_completed(
-                "req_3",
-                "acct_api_1",
-                now_ms2,
-                "1.20",
-                2000,
-            ))))
-            .unwrap(),
-            Vec::new(),
-        )
+    // 8. 再次触顶 → 停用；管理员在原生菜单启用（默认不联动清零）
+    let t1 = u64::try_from(now_utc_ms()).unwrap() + 50;
+    host.observe(sample_completed("req_3", "acct_api_1", t1, "25", 100))
         .await;
     assert!(!host.accounts["acct_api_1"].enabled);
-
-    // 把 autoDisabledAtMs 往前拨过 2 秒宽限期，再模拟原生管理端将其置为 enabled=true
-    if let Some((val, _)) = host
-        .state
-        .get_mut(&("account_quotas".to_owned(), "acct_api_1".to_owned()))
-    {
-        val["autoDisabledAtMs"] = json!(1_i64);
-    }
     host.accounts.get_mut("acct_api_1").unwrap().enabled = true;
+    // 停用后的宽限期内读到「已启用」会被视为读取滞后，需等宽限期结束
+    tokio::time::sleep(std::time::Duration::from_millis(5_100)).await;
+    let disables_before = host.batch_updates.len();
+    host.reconcile().await;
+    let view = host.account_view("acct_api_1").await;
+    assert_eq!(
+        view["usedAmount"], "25",
+        "native enable must not silently reset usage"
+    );
+    assert_eq!(view["autoDisabledByPlugin"], false);
+    assert_eq!(view["nativeOverride"], true);
+    assert_eq!(
+        host.batch_updates.len(),
+        disables_before,
+        "must not fight the admin"
+    );
+    assert!(host.accounts["acct_api_1"].enabled);
+    // 调度过滤仍然生效
+    assert!(matches!(
+        host.schedule(&["acct_api_1"]).await,
+        AccountScheduleDecision::DelegateFiltered { .. }
+    ));
 
-    let _ = host
-        .call(
-            "plugin.reconcile",
-            Stage::Maintenance,
-            json!({}),
-            Vec::new(),
+    // 9. 调高限额 → 不再触顶，调度放行
+    let (status, _) = host
+        .management(
+            "POST",
+            "api/accounts/policy",
+            Some(json!({
+                "accountId": "acct_api_1",
+                "policyMode": "custom",
+                "cycle": "weekly",
+                "maxAmount": "100",
+                "probeConfig": { "enabled": true, "vendor": "auto", "autoAdjustLimitByRatio": true }
+            })),
         )
         .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        host.schedule(&["acct_api_1"]).await,
+        AccountScheduleDecision::Delegate
+    );
 
-    let (ov_res, ov_body) = host
-        .call(
-            "management.handle",
-            Stage::Management,
-            serde_json::to_value(ManagementRequest {
-                method: "GET".into(),
-                path: "api/overview".into(),
-                query: String::new(),
-                content_type: None,
-                headers: Vec::new(),
-            })
-            .unwrap(),
-            Vec::new(),
-        )
+    // 10. 全量同步与维护互斥：管理页全量同步正常返回报告
+    let (status, body) = host
+        .management("POST", "api/accounts/sync", Some(json!({})))
         .await;
-    let ov_mgmt: ManagementResponse = serde_json::from_value(ov_res).unwrap();
-    assert_eq!(ov_mgmt.status, 200);
-    let ov_json: Value = serde_json::from_slice(&ov_body).unwrap();
-    let api_row = &ov_json["accounts"][0];
-    assert_eq!(api_row["accountId"], "acct_api_1");
-    assert_eq!(api_row["exceeded"], false);
-    assert_eq!(api_row["usedCostUsd"], "0");
-    assert_eq!(api_row["lastResetReason"], "native_reenable");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["report"]["failedAccounts"], 0);
 
     host.shutdown(task).await;
+}
+
+#[tokio::test]
+async fn native_reenable_resets_only_when_opted_in_and_cli_uses_unified_validation() {
+    let config = PluginConfig {
+        auto_reset_on_native_reenable: true,
+        ..PluginConfig::default()
+    };
+    let (mut host, task) = MockHost::start(config).await;
+    host.insert_account("acct", "xai", "api_key", true);
+    let res = host
+        .cli(
+            "set-limit",
+            &[
+                ("account-id", CommandValue::String("acct".into())),
+                ("mode", CommandValue::String("custom".into())),
+                ("max-requests", CommandValue::Int64(1)),
+            ],
+        )
+        .await;
+    assert_eq!(res.exit_code, 0, "{}", res.stderr);
+    let t = u64::try_from(now_utc_ms()).unwrap() + 50;
+    host.observe(sample_completed("r1", "acct", t, "0", 10))
+        .await;
+    assert!(!host.accounts["acct"].enabled);
+
+    host.accounts.get_mut("acct").unwrap().enabled = true;
+    // 宽限期内不处理原生启用
+    host.reconcile().await;
+    assert_eq!(host.account_view("acct").await["usedRequests"], 1);
+    tokio::time::sleep(std::time::Duration::from_millis(5_100)).await;
+    host.reconcile().await;
+    let view = host.account_view("acct").await;
+    assert_eq!(view["usedRequests"], 0);
+    assert_eq!(view["lastResetReason"], "native_reenable");
+
+    // CLI 参数范围由统一校验拒绝
+    let res = host
+        .cli(
+            "set-limit",
+            &[
+                ("account-id", CommandValue::String("acct".into())),
+                ("mode", CommandValue::String("custom".into())),
+                ("stop-percent", CommandValue::Int(10)),
+            ],
+        )
+        .await;
+    assert_eq!(res.exit_code, 1);
+    assert!(res.stderr.contains("stopPercent"));
+    host.shutdown(task).await;
+}
+
+#[tokio::test]
+async fn cold_start_scheduler_loads_state_and_running_requests_are_tracked() {
+    let now = now_utc_ms();
+    let policy = json!({
+        "schema": 3,
+        "accountId": "acct",
+        "policyMode": "custom",
+        "customPolicy": { "cycle": "manual", "maxAmount": null, "maxTotalTokens": null, "maxRequests": 2, "stopPercent": null },
+        "probeConfig": { "enabled": false, "vendor": "auto", "intervalMinutes": null, "autoAdjustLimitByRatio": false, "useUpstreamGrantAsBase": false, "groupHint": null },
+        "cycle": { "cycleKey": "manual:1#0", "startedAtMs": now - 60_000, "nextResetAtMs": null, "lastResetAtMs": now - 60_000, "lastResetReason": "initial", "resetCount": 0 },
+        "enforcement": { "autoDisabledByPlugin": false, "autoDisabledAtMs": null, "nativeOverrideCycleKey": null },
+        "updatedAtMs": now - 60_000
+    });
+    let ledger = json!({
+        "schema": 1,
+        "accountId": "acct",
+        "cycleKey": "manual:1#0",
+        "reconciledUntilMs": now - 60_000,
+        "reconciledIdsAtWatermark": [],
+        "trackedRunningIds": [],
+        "durable": { "amount": "0", "totalTokens": 0, "inputTokens": 0, "outputTokens": 0, "requests": 2, "unknownCostRequests": 0 },
+        "updatedAtMs": now - 60_000
+    });
+    let state = BTreeMap::from([
+        ((POLICY_NS.to_owned(), "acct".to_owned()), (policy, 1)),
+        ((LEDGER_NS.to_owned(), "acct".to_owned()), (ledger, 1)),
+    ]);
+    let config = PluginConfig {
+        auto_disable_on_limit: false,
+        ..PluginConfig::default()
+    };
+    let (mut host, task) = MockHost::start_with_state(config, state).await;
+    host.insert_account("acct", "openai", "api_key", true);
+
+    // 首轮对账前，调度器有界加载缓存后即可拦截
+    assert_eq!(
+        host.schedule(&["acct"]).await,
+        AccountScheduleDecision::DelegateFiltered {
+            exclude_account_ids: vec!["acct".into()]
+        }
+    );
+
+    // 运行中的请求被跟踪，完成后经单条查询吸收且只计一次
+    let started = now - 30_000;
+    host.usage_records = vec![usage_fact(
+        "run",
+        "acct",
+        started,
+        None,
+        "0",
+        UsageOutcome::Running,
+    )];
+    host.reconcile().await;
+    let ledger = &host.state[&(LEDGER_NS.to_owned(), "acct".to_owned())].0;
+    assert_eq!(ledger["trackedRunningIds"], json!(["run"]));
+    host.usage_records = vec![usage_fact(
+        "run",
+        "acct",
+        started,
+        Some(started + 100),
+        "1.5",
+        UsageOutcome::Succeeded,
+    )];
+    host.reconcile().await;
+    host.reconcile().await;
+    let view = host.account_view("acct").await;
+    assert_eq!(view["usedRequests"], 3);
+    assert_eq!(view["usedAmount"], "1.5");
+    host.shutdown(task).await;
+}
+
+#[tokio::test]
+async fn state_migrate_v2_to_v3_via_session() {
+    let (mut host, task) = MockHost::start(PluginConfig::default()).await;
+    let req = StateMigrationRequest {
+        namespace: POLICY_NS.into(),
+        from_schema_version: 2,
+        to_schema_version: 3,
+        records: vec![StateMigrationRecord {
+            key: "acct_legacy".into(),
+            version: 3,
+            value: json!({
+                "schema": 2,
+                "accountId": "acct_legacy",
+                "policyMode": "custom",
+                "customPolicy": { "cycle": "monthly", "maxAmount": "40", "baseAmount": "20", "maxTotalTokens": null, "maxRequests": null, "stopPercent": null },
+                "cycleStartedAtMs": 1_700_000_000_000_i64,
+                "nextResetAtMs": 1_701_388_800_000_i64,
+                "cycleKey": "monthly:1700000000000",
+                "lastResetAtMs": 1_700_000_000_000_i64,
+                "lastResetReason": "initial",
+                "resetCount": 0,
+                "autoDisabledByPlugin": false,
+                "autoDisabledAtMs": null,
+                "probeConfig": { "enabled": false, "vendor": "auto", "intervalMinutes": null, "autoAdjustLimitByRatio": false, "groupHint": null },
+                "probeSnapshot": null,
+                "updatedAtMs": 1_700_000_000_000_i64
+            }),
+        }],
+    };
+    let (_, bytes) = host
+        .call(
+            "plugin.state.migrate",
+            Stage::Configuration,
+            json!({}),
+            serde_json::to_vec(&req).unwrap(),
+        )
+        .await;
+    let result: StateMigrationResult = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result.changes.len(), 1);
+    match &result.changes[0] {
+        gateway_plugin_sdk::call::host::StateMigrationChange::Replace { key, value } => {
+            assert_eq!(key, "acct_legacy");
+            assert_state_matches_schema(POLICY_NS, value);
+        }
+        _ => panic!("expected a Replace migration change"),
+    }
+    host.shutdown(task).await;
+}
+
+/// 按 plugin.json 中对应命名空间的 schema 与单值上限校验写入值（模拟宿主行为）
+fn assert_state_matches_schema(namespace: &str, value: &Value) {
+    let raw: Value =
+        serde_json::from_slice(cpr_api_account_quota::manifest::AUTHOR_MANIFEST_BYTES).unwrap();
+    let state = raw["state"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["namespace"] == namespace)
+        .unwrap_or_else(|| panic!("undeclared namespace {namespace}"));
+    let validator = jsonschema::validator_for(&state["schema"]).expect("schema must compile");
+    let errors: Vec<String> = validator
+        .iter_errors(value)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "state put to {namespace} violates schema: {errors:?}\n{value}"
+    );
+    let size = serde_json::to_vec(value).unwrap().len();
+    let limit = state["maximumValueBytes"].as_u64().unwrap();
+    assert!(
+        u64::try_from(size).unwrap() <= limit,
+        "{namespace} value {size} B exceeds {limit} B"
+    );
+}
+
+fn mock_newapi_upstream(host: &mut MockHost) {
+    host.http_mocks.insert(
+        "https://relay.example.com/api/usage/token".to_owned(),
+        (
+            200,
+            serde_json::to_vec(&json!({
+                "code": true,
+                "data": {
+                    "total_granted": 5_000_000,
+                    "total_used": 1_000_000,
+                    "total_available": 4_000_000,
+                    "unlimited_quota": false,
+                    "group": "vip"
+                }
+            }))
+            .unwrap(),
+        ),
+    );
+    host.http_mocks.insert(
+        "https://relay.example.com/api/status".to_owned(),
+        (
+            200,
+            serde_json::to_vec(&json!({ "data": { "quota_per_unit": 500_000 } })).unwrap(),
+        ),
+    );
+    host.http_mocks.insert(
+        "https://relay.example.com/api/pricing".to_owned(),
+        (
+            200,
+            serde_json::to_vec(&json!({ "group_ratio": { "default": 1, "vip": 0.5 } })).unwrap(),
+        ),
+    );
+}
+
+fn usage_fact(
+    id: &str,
+    account: &str,
+    started_at_ms: i64,
+    completed_at_ms: Option<i64>,
+    amount: &str,
+    outcome: UsageOutcome,
+) -> UsageRecordFact {
+    UsageRecordFact {
+        id: id.to_owned(),
+        data: UsageRecordData {
+            client_key_ref: "key_1".into(),
+            provider: Some("openai".into()),
+            account_ref: Some(account.to_owned()),
+            requested_model: Some("gpt-5".into()),
+            model: Some("gpt-5".into()),
+            protocol: "openai".into(),
+            operation: "generate".into(),
+            endpoint: "/v1/responses".into(),
+            client_transport: "http".into(),
+            service_tier: None,
+            started_at_ms,
+            completed_at_ms,
+            outcome,
+            tokens: UsageTokens {
+                input_tokens: Some(UsageCount(5)),
+                output_tokens: Some(UsageCount(5)),
+                total_tokens: Some(UsageCount(10)),
+                ..UsageTokens::default()
+            },
+            cost: UsageCost::Known {
+                source: UsageCostSource::Calculated,
+                amount: amount.to_owned(),
+                currency: "USD".into(),
+            },
+        },
+        user_agent: None,
+        reasoning_effort: None,
+        subagent_kind: None,
+        request_kind: None,
+        routing_scope: None,
+        routing_group_refs: Vec::new(),
+        recovered: false,
+        request_counted: true,
+        usage_counted: true,
+    }
 }
 
 fn sample_completed(
     request_id: &str,
     account_id: &str,
     completed_at_ms: u64,
-    cost_usd: &str,
+    amount: &str,
     total_tokens: u64,
 ) -> RequestCompleted {
     RequestCompleted {
@@ -659,7 +1140,7 @@ fn sample_completed(
                 status: RequestCostStatus::Known,
                 source: RequestCostSource::Calculated,
                 total: Some(RequestMoney {
-                    amount: cost_usd.to_owned(),
+                    amount: amount.to_owned(),
                     currency: "USD".to_owned(),
                 }),
             }),

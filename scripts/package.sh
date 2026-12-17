@@ -9,10 +9,14 @@ RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.1}"
 TARGET="${TARGET:-x86_64-unknown-linux-gnu}"
 BIN_NAME="cpr-api-account-quota"
 PLUGIN_CLI="${PLUGIN_CLI:-$ROOT_DIR/.tools/bin/cpr-plugin}"
-LOCK_FLAG=""
-if [[ -f backend/Cargo.lock ]]; then
-  LOCK_FLAG="--locked"
-fi
+# 锁文件必须随源码提交，构建一律使用 --locked / --frozen-lockfile，保证可复现
+for lock in backend/Cargo.lock frontend/pnpm-lock.yaml; do
+  if [[ ! -f "$lock" ]]; then
+    echo "ERROR: missing lockfile $lock; commit it before packaging" >&2
+    exit 1
+  fi
+done
+LOCK_FLAG="--locked"
 
 echo "==> [1/6] Checking Rust formatting, clippy, and unit/session tests"
 cargo "+$RUST_TOOLCHAIN" fmt --manifest-path backend/Cargo.toml --check
@@ -20,11 +24,7 @@ RUST_MIN_STACK=16777216 cargo "+$RUST_TOOLCHAIN" clippy --manifest-path backend/
 RUST_MIN_STACK=16777216 cargo "+$RUST_TOOLCHAIN" test --manifest-path backend/Cargo.toml $LOCK_FLAG
 
 echo "==> [2/6] Building Vue management frontend"
-if [[ -f frontend/pnpm-lock.yaml ]]; then
-  pnpm --dir frontend install --frozen-lockfile
-else
-  pnpm --dir frontend install
-fi
+pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend build
 
 echo "==> [3/6] Verifying CPR iframe HTML & asset size contract"

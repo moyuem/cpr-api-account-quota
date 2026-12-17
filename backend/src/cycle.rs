@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-const MS_PER_MINUTE: i64 = 60_000;
-const MS_PER_DAY: i64 = 86_400_000;
+pub const MS_PER_MINUTE: i64 = 60_000;
+pub const MS_PER_DAY: i64 = 86_400_000;
+pub const MS_PER_WEEK: i64 = 7 * MS_PER_DAY;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -9,79 +10,138 @@ pub enum CycleMode {
     #[default]
     Manual,
     Daily,
+    /// 每周（固定 7 天滚动周期，从保存策略/自定义首周期起算）
     Weekly,
+    /// 每月（自然月，次月 1 日 00:00 重置；首周期可自定义天数）
     Monthly,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CycleWindow {
+pub struct CycleSchedule {
     pub cycle_key: String,
     pub start_ms: i64,
     pub next_reset_at_ms: Option<i64>,
 }
 
-/// 根据周期模式、当前 UTC 毫秒时间戳与本地时区偏移（分钟），计算当前周期键与起止边界
+/// 从策略保存或手动重置时刻 `anchor_ms` 计算初始周期与首次重置时间。
+/// - `first_reset_at_ms` 优先（需大于 `anchor_ms`）
+/// - 其次 `first_cycle_days`（如设置 4 天表示首个周期 4 天后自动重置）
+/// - 否则使用该模式的标准周期长度（Daily=1天，Weekly=7天，Monthly=下个自然月 1 日 00:00）
 #[must_use]
-pub fn current_cycle_window(
+pub fn schedule_initial_cycle(
     mode: CycleMode,
-    now_ms: i64,
+    anchor_ms: i64,
     timezone_offset_minutes: i32,
-    manual_anchor_ms: i64,
-) -> CycleWindow {
-    let offset_ms = i64::from(timezone_offset_minutes) * MS_PER_MINUTE;
+    first_cycle_days: Option<u32>,
+    first_reset_at_ms: Option<i64>,
+) -> CycleSchedule {
+    let custom_end = first_reset_at_ms.filter(|&ts| ts > anchor_ms).or_else(|| {
+        first_cycle_days
+            .filter(|&days| days > 0)
+            .map(|days| anchor_ms.saturating_add(i64::from(days).saturating_mul(MS_PER_DAY)))
+    });
+
     match mode {
-        CycleMode::Manual => CycleWindow {
-            cycle_key: format!("manual:{manual_anchor_ms}"),
-            start_ms: manual_anchor_ms,
+        CycleMode::Manual => CycleSchedule {
+            cycle_key: format!("manual:{anchor_ms}"),
+            start_ms: anchor_ms,
             next_reset_at_ms: None,
         },
         CycleMode::Daily => {
-            let local_ms = now_ms.saturating_add(offset_ms);
-            let local_days = local_ms.div_euclid(MS_PER_DAY);
-            let (year, month, day) = civil_from_days(local_days);
-            let start_ms = local_days * MS_PER_DAY - offset_ms;
-            let next_reset_at_ms = (local_days + 1) * MS_PER_DAY - offset_ms;
-            CycleWindow {
-                cycle_key: format!("daily:{year:04}-{month:02}-{day:02}"),
-                start_ms,
-                next_reset_at_ms: Some(next_reset_at_ms),
+            let next = custom_end.unwrap_or_else(|| anchor_ms.saturating_add(MS_PER_DAY));
+            CycleSchedule {
+                cycle_key: format!("daily:{anchor_ms}"),
+                start_ms: anchor_ms,
+                next_reset_at_ms: Some(next),
             }
         }
         CycleMode::Weekly => {
-            let local_ms = now_ms.saturating_add(offset_ms);
-            let local_days = local_ms.div_euclid(MS_PER_DAY);
-            // 1970-01-01 是星期四 (offset 3 from Monday)
-            let days_since_monday = (local_days + 3).rem_euclid(7);
-            let monday_days = local_days - days_since_monday;
-            let (year, month, day) = civil_from_days(monday_days);
-            let start_ms = monday_days * MS_PER_DAY - offset_ms;
-            let next_reset_at_ms = (monday_days + 7) * MS_PER_DAY - offset_ms;
-            CycleWindow {
-                cycle_key: format!("weekly:{year:04}-{month:02}-{day:02}"),
-                start_ms,
-                next_reset_at_ms: Some(next_reset_at_ms),
+            let next = custom_end.unwrap_or_else(|| anchor_ms.saturating_add(MS_PER_WEEK));
+            CycleSchedule {
+                cycle_key: format!("weekly:{anchor_ms}"),
+                start_ms: anchor_ms,
+                next_reset_at_ms: Some(next),
             }
         }
         CycleMode::Monthly => {
-            let local_ms = now_ms.saturating_add(offset_ms);
-            let local_days = local_ms.div_euclid(MS_PER_DAY);
-            let (year, month, _) = civil_from_days(local_days);
-            let month_start_days = days_from_civil(year, month, 1);
-            let (next_year, next_month) = if month == 12 {
-                (year + 1, 1)
-            } else {
-                (year, month + 1)
-            };
-            let next_month_start_days = days_from_civil(next_year, next_month, 1);
-            let start_ms = month_start_days * MS_PER_DAY - offset_ms;
-            let next_reset_at_ms = next_month_start_days * MS_PER_DAY - offset_ms;
-            CycleWindow {
-                cycle_key: format!("monthly:{year:04}-{month:02}"),
-                start_ms,
-                next_reset_at_ms: Some(next_reset_at_ms),
+            let next = custom_end
+                .unwrap_or_else(|| next_natural_month_start_ms(anchor_ms, timezone_offset_minutes));
+            CycleSchedule {
+                cycle_key: format!("monthly:{anchor_ms}"),
+                start_ms: anchor_ms,
+                next_reset_at_ms: Some(next),
             }
         }
     }
+}
+
+/// 当 `now_ms >= current_next_reset_at_ms` 时推进到包含 `now_ms` 的新周期。
+/// - `Daily` 每次前进 1 天（24 小时）
+/// - `Weekly` 每次前进 7 天（例如首周期 4 天结束后，后续严格每 7 天重置）
+/// - `Monthly` 后续按自然月（每月 1 日本地 00:00）滚动
+#[must_use]
+pub fn advance_cycle_if_due(
+    mode: CycleMode,
+    current_next_reset_at_ms: Option<i64>,
+    now_ms: i64,
+    timezone_offset_minutes: i32,
+) -> Option<CycleSchedule> {
+    if mode == CycleMode::Manual {
+        return None;
+    }
+    let due_at = current_next_reset_at_ms?;
+    if now_ms < due_at {
+        return None;
+    }
+
+    let (start_ms, next_reset_at_ms, prefix) = match mode {
+        CycleMode::Manual => return None,
+        CycleMode::Daily => {
+            let elapsed = now_ms.saturating_sub(due_at);
+            let steps = elapsed / MS_PER_DAY;
+            let start = due_at.saturating_add(steps.saturating_mul(MS_PER_DAY));
+            let next = start.saturating_add(MS_PER_DAY);
+            (start, next, "daily")
+        }
+        CycleMode::Weekly => {
+            let elapsed = now_ms.saturating_sub(due_at);
+            let steps = elapsed / MS_PER_WEEK;
+            let start = due_at.saturating_add(steps.saturating_mul(MS_PER_WEEK));
+            let next = start.saturating_add(MS_PER_WEEK);
+            (start, next, "weekly")
+        }
+        CycleMode::Monthly => {
+            let mut start = due_at;
+            let mut next = next_natural_month_start_ms(start, timezone_offset_minutes);
+            while now_ms >= next {
+                start = next;
+                next = next_natural_month_start_ms(start, timezone_offset_minutes);
+            }
+            (start, next, "monthly")
+        }
+    };
+
+    Some(CycleSchedule {
+        cycle_key: format!("{prefix}:{start_ms}"),
+        start_ms,
+        next_reset_at_ms: Some(next_reset_at_ms),
+    })
+}
+
+/// 计算 `anchor_ms` 所在自然月的下个月 1 日本地 00:00 对应的 UTC 毫秒时间戳
+#[must_use]
+pub fn next_natural_month_start_ms(anchor_ms: i64, timezone_offset_minutes: i32) -> i64 {
+    let offset_ms = i64::from(timezone_offset_minutes) * MS_PER_MINUTE;
+    let local_ms = anchor_ms.saturating_add(offset_ms);
+    let local_days = local_ms.div_euclid(MS_PER_DAY);
+    let (year, month, _) = civil_from_days(local_days);
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next_month_start_days = days_from_civil(next_year, next_month, 1);
+    next_month_start_days * MS_PER_DAY - offset_ms
 }
 
 /// Howard Hinnant 算法：自 1970-01-01 的天数转公历 (year, month 1..=12, day 1..=31)
@@ -132,28 +192,48 @@ mod tests {
     }
 
     #[test]
-    fn daily_weekly_monthly_windows_with_utc8() {
-        // 2026-12-16T16:30:00Z == 2026-12-17 00:30:00 UTC+8 (Thursday)
-        let now_ms = days_from_civil(2026, 12, 16) * MS_PER_DAY + 16 * 3_600_000 + 30 * 60_000;
-        let daily = current_cycle_window(CycleMode::Daily, now_ms, 480, 0);
-        assert_eq!(daily.cycle_key, "daily:2026-12-17");
-        assert_eq!(
-            daily.start_ms,
-            days_from_civil(2026, 12, 16) * MS_PER_DAY + 16 * 3_600_000
-        );
-        assert_eq!(daily.next_reset_at_ms, Some(daily.start_ms + MS_PER_DAY));
+    fn weekly_custom_first_cycle_then_rolls_by_7_days() {
+        let save_ms = days_from_civil(2026, 12, 17) * MS_PER_DAY + 4 * 3_600_000;
+        // 首个周期只剩 4 天
+        let first = schedule_initial_cycle(CycleMode::Weekly, save_ms, 480, Some(4), None);
+        assert_eq!(first.start_ms, save_ms);
+        assert_eq!(first.next_reset_at_ms, Some(save_ms + 4 * MS_PER_DAY));
 
-        let weekly = current_cycle_window(CycleMode::Weekly, now_ms, 480, 0);
-        // 2026-12-17 is Thursday -> Monday is 2026-12-14
-        assert_eq!(weekly.cycle_key, "weekly:2026-12-14");
-        assert_eq!(
-            weekly.next_reset_at_ms,
-            Some(weekly.start_ms + 7 * MS_PER_DAY)
+        // 第 3 天尚未到期
+        assert!(
+            advance_cycle_if_due(
+                CycleMode::Weekly,
+                first.next_reset_at_ms,
+                save_ms + 3 * MS_PER_DAY,
+                480
+            )
+            .is_none()
         );
 
-        let monthly = current_cycle_window(CycleMode::Monthly, now_ms, 480, 0);
-        assert_eq!(monthly.cycle_key, "monthly:2026-12");
-        let jan_1_utc8_ms = days_from_civil(2027, 1, 1) * MS_PER_DAY - 480 * MS_PER_MINUTE;
-        assert_eq!(monthly.next_reset_at_ms, Some(jan_1_utc8_ms));
+        // 第 4 天到期 -> 触发重置，后续自动按 7 天滚动
+        let second = advance_cycle_if_due(
+            CycleMode::Weekly,
+            first.next_reset_at_ms,
+            save_ms + 4 * MS_PER_DAY + 1000,
+            480,
+        )
+        .expect("should roll over at day 4");
+        assert_eq!(second.start_ms, save_ms + 4 * MS_PER_DAY);
+        assert_eq!(second.next_reset_at_ms, Some(save_ms + 11 * MS_PER_DAY));
+    }
+
+    #[test]
+    fn monthly_natural_calendar_rollover_with_utc8() {
+        // 2026-12-17 12:00 UTC+8
+        let save_ms = days_from_civil(2026, 12, 17) * MS_PER_DAY + 4 * 3_600_000;
+        let first = schedule_initial_cycle(CycleMode::Monthly, save_ms, 480, None, None);
+        let jan1_utc8 = days_from_civil(2027, 1, 1) * MS_PER_DAY - 480 * MS_PER_MINUTE;
+        let feb1_utc8 = days_from_civil(2027, 2, 1) * MS_PER_DAY - 480 * MS_PER_MINUTE;
+        assert_eq!(first.next_reset_at_ms, Some(jan1_utc8));
+
+        let next = advance_cycle_if_due(CycleMode::Monthly, first.next_reset_at_ms, jan1_utc8, 480)
+            .expect("should roll on Jan 1 00:00 UTC+8");
+        assert_eq!(next.start_ms, jan1_utc8);
+        assert_eq!(next.next_reset_at_ms, Some(feb1_utc8));
     }
 }
