@@ -974,7 +974,10 @@ async fn end_to_end_quota_lifecycle() {
         .await;
     assert_eq!(s1, 200, "{b1}");
     assert_eq!(b1["account"]["probeSnapshot"]["totalUsed"], "0.10804");
-    assert_eq!(b1["account"]["probeSnapshot"]["empiricalRatio"], Value::Null);
+    assert_eq!(
+        b1["account"]["probeSnapshot"]["empiricalRatio"],
+        Value::Null
+    );
 
     let t2 = u64::try_from(now_utc_ms()).unwrap() + 50;
     host.observe(sample_completed("req_emp", "acct_unlim", t2, "10", 1000))
