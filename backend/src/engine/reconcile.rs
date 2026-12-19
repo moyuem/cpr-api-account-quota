@@ -31,7 +31,7 @@ use crate::{
     evaluate::{current_usage, due_rollover},
     host_api::{emit_log, get_runtime_account, get_usage_record, list_accounts, scan_usage},
     ledger::{ScannedRecord, apply_scan, usage_from_record},
-    model::{LedgerRecord, ProbeRecord},
+    model::{LedgerRecord, ProbeAnchor, ProbeRecord},
     store::Slot,
     transitions::EnforcementAction,
     upstream_probe::{error_snapshot, probe_upstream_account},
@@ -540,12 +540,21 @@ impl QuotaEngine {
                 if due_rollover(p, self.config(), stored_at_ms).is_some() {
                     None
                 } else {
-                    Some((p.cycle.cycle_key.clone(), current_usage(&e.view()).amount))
+                    let usage = current_usage(&e.view());
+                    Some((
+                        p.cycle.cycle_key.clone(),
+                        usage.amount,
+                        usage.unknown_cost_requests,
+                    ))
                 }
             });
             (prev, anchor)
         });
-        let anchor_ref = anchor.as_ref().map(|(k, u)| (k.as_str(), *u));
+        let anchor_ref = anchor.as_ref().map(|(k, u, unk)| ProbeAnchor {
+            cycle_key: k.as_str(),
+            usage_amount: *u,
+            unknown_cost_requests: *unk,
+        });
         let record = ProbeRecord::from_snapshot(
             account.account_id.clone(),
             snapshot,

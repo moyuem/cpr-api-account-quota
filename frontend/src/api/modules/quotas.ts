@@ -67,6 +67,10 @@ export interface ProbeSnapshot {
   /** 按倍率实时折算出的生效金额上限（派生值，不持久化） */
   adjustedLimitAmount: string | null
   lastGoodRatio: string | null
+  /** 由 Δ上游已用 ÷ Δ本地计价 实测反推出的真实倍率 */
+  empiricalRatio: string | null
+  effectiveRatio: string | null
+  effectiveRatioSource: string | null
   message: string | null
 }
 

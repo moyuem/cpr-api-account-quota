@@ -582,8 +582,8 @@ fn author_manifest_and_default_config_are_single_sourced() {
     assert_eq!(namespaces, vec![POLICY_NS, LEDGER_NS, "quota_probes"]);
     assert_eq!(parsed.state[0].schema_version, 3);
     assert_eq!(parsed.state[0].migrates_from, vec![1, 2]);
-    assert_eq!(parsed.state[2].schema_version, 2);
-    assert_eq!(parsed.state[2].migrates_from, vec![1]);
+    assert_eq!(parsed.state[2].schema_version, 3);
+    assert_eq!(parsed.state[2].migrates_from, vec![1, 2]);
 
     let raw: Value =
         serde_json::from_slice(cpr_api_account_quota::manifest::AUTHOR_MANIFEST_BYTES).unwrap();
@@ -739,7 +739,8 @@ async fn end_to_end_quota_lifecycle() {
         AccountScheduleDecision::Delegate
     );
 
-    // 3.5 上游余额按 0.5x 扣掉 7.5（剩 2.5）后再次探测：探测点锚定 15 + 2.5/0.5 = 20，限额不缩水
+    // 3.5 上游余额按 0.5x 扣掉 7.5（剩 2.5，total_used 从 2.0 增至 9.5）后再次探测：
+    //     探测点锚定 15 + 2.5/0.5 = 20，限额不缩水，且实测倍率校准为 0.5x
     host.http_mocks.insert(
         "https://relay.example.com/api/usage/token/".to_owned(),
         (
@@ -747,8 +748,8 @@ async fn end_to_end_quota_lifecycle() {
             serde_json::to_vec(&json!({
                 "code": true,
                 "data": {
-                    "total_granted": 5_000_000,
-                    "total_used": 3_750_000,
+                    "total_granted": 6_000_000,
+                    "total_used": 4_750_000,
                     "total_available": 1_250_000,
                     "unlimited_quota": false,
                     "group": "vip"
@@ -766,6 +767,10 @@ async fn end_to_end_quota_lifecycle() {
         .await;
     assert_eq!(probe_status, 200, "{probe_body}");
     assert_eq!(probe_body["account"]["effectivePolicy"]["maxAmount"], "20");
+    assert_eq!(
+        probe_body["account"]["probeSnapshot"]["empiricalRatio"],
+        "0.5"
+    );
     assert_eq!(probe_body["account"]["exceeded"], false);
 
     // 4. 再累计 6（21 ≥ 20）：停用原生账号 + 调度过滤
@@ -940,6 +945,68 @@ async fn end_to_end_quota_lifecycle() {
     assert_eq!(unlim["effectivePolicy"]["maxAmount"], Value::Null);
     assert_eq!(unlim["exceeded"], false);
 
+    // 12. 模拟 New API 无 /api/pricing 且令牌无限额，仅靠 total_used 差值自动实测反推 0.25x 倍率
+    host.http_mocks
+        .remove("https://relay.example.com/api/pricing");
+    host.http_mocks.insert(
+        "https://relay.example.com/api/usage/token/".to_owned(),
+        (
+            200,
+            serde_json::to_vec(&json!({
+                "code": true,
+                "data": {
+                    "object": "token_usage",
+                    "total_granted": 0,
+                    "total_used": 54_020,
+                    "total_available": 0,
+                    "unlimited_quota": true
+                }
+            }))
+            .unwrap(),
+        ),
+    );
+    let (s1, b1) = host
+        .management(
+            "POST",
+            "api/accounts/probe",
+            Some(json!({ "accountId": "acct_unlim" })),
+        )
+        .await;
+    assert_eq!(s1, 200, "{b1}");
+    assert_eq!(b1["account"]["probeSnapshot"]["totalUsed"], "0.10804");
+    assert_eq!(b1["account"]["probeSnapshot"]["empiricalRatio"], Value::Null);
+
+    let t2 = u64::try_from(now_utc_ms()).unwrap() + 50;
+    host.observe(sample_completed("req_emp", "acct_unlim", t2, "10", 1000))
+        .await;
+    host.http_mocks.insert(
+        "https://relay.example.com/api/usage/token/".to_owned(),
+        (
+            200,
+            serde_json::to_vec(&json!({
+                "code": true,
+                "data": {
+                    "object": "token_usage",
+                    "total_granted": 0,
+                    "total_used": 1_304_020,
+                    "total_available": 0,
+                    "unlimited_quota": true
+                }
+            }))
+            .unwrap(),
+        ),
+    );
+    let (s2, b2) = host
+        .management(
+            "POST",
+            "api/accounts/probe",
+            Some(json!({ "accountId": "acct_unlim" })),
+        )
+        .await;
+    assert_eq!(s2, 200, "{b2}");
+    assert_eq!(b2["account"]["probeSnapshot"]["empiricalRatio"], "0.25");
+    assert_eq!(b2["account"]["probeSnapshot"]["effectiveRatio"], "0.25");
+
     host.shutdown(task).await;
 }
 
@@ -1111,11 +1178,11 @@ async fn state_migrate_v2_to_v3_via_session() {
         _ => panic!("expected a Replace migration change"),
     }
 
-    // 同步验证 quota_probes v1 -> v2（v0.1.1 / v0.1.2 升级至 v0.1.3）
+    // 同步验证 quota_probes v1 -> v3（v0.1.1 / v0.1.2 升级至 v0.1.4）
     let probe_req = StateMigrationRequest {
         namespace: "quota_probes".into(),
         from_schema_version: 1,
-        to_schema_version: 2,
+        to_schema_version: 3,
         records: vec![
             StateMigrationRecord {
                 key: "acct_norm".into(),
@@ -1181,7 +1248,7 @@ async fn state_migrate_v2_to_v3_via_session() {
         match change {
             gateway_plugin_sdk::call::host::StateMigrationChange::Replace { key, value } => {
                 assert_state_matches_schema("quota_probes", value);
-                assert_eq!(value["schema"], 2);
+                assert_eq!(value["schema"], 3);
                 if key == "acct_sentinel" {
                     assert_eq!(value["snapshot"]["unlimitedQuota"], true);
                     assert_eq!(value["snapshot"]["remainingBalance"], Value::Null);
@@ -1189,6 +1256,62 @@ async fn state_migrate_v2_to_v3_via_session() {
             }
             _ => panic!("expected Replace migration change for quota_probes"),
         }
+    }
+
+    // 同步验证 quota_probes v2 -> v3（v0.1.3 升级至 v0.1.4，保留既有锚点）
+    let probe_v2_req = StateMigrationRequest {
+        namespace: "quota_probes".into(),
+        from_schema_version: 2,
+        to_schema_version: 3,
+        records: vec![StateMigrationRecord {
+            key: "acct_v2".into(),
+            version: 2,
+            value: json!({
+                "schema": 2,
+                "accountId": "acct_v2",
+                "snapshot": {
+                    "probedAtMs": 1_700_000_000_000_i64,
+                    "status": "ok",
+                    "detectedVendor": "newapi",
+                    "remainingBalance": "8",
+                    "totalGranted": "10",
+                    "totalUsed": "2",
+                    "unlimitedQuota": false,
+                    "detectedGroup": null,
+                    "detectedRatio": null,
+                    "ratioSource": null,
+                    "message": null
+                },
+                "lastGoodRatio": null,
+                "lastGoodRatioSource": null,
+                "lastGoodRatioAtMs": null,
+                "lastGoodBalance": "8",
+                "lastGoodUnlimitedQuota": false,
+                "lastGoodBalanceAtMs": 1_700_000_000_000_i64,
+                "anchorCycleKey": "weekly:1#0",
+                "anchorUsageAmount": "4"
+            }),
+        }],
+    };
+    let (_, probe_v2_bytes) = host
+        .call(
+            "plugin.state.migrate",
+            Stage::Configuration,
+            json!({}),
+            serde_json::to_vec(&probe_v2_req).unwrap(),
+        )
+        .await;
+    let probe_v2_res: StateMigrationResult = serde_json::from_slice(&probe_v2_bytes).unwrap();
+    assert_eq!(probe_v2_res.changes.len(), 1);
+    match &probe_v2_res.changes[0] {
+        gateway_plugin_sdk::call::host::StateMigrationChange::Replace { key, value } => {
+            assert_eq!(key, "acct_v2");
+            assert_state_matches_schema("quota_probes", value);
+            assert_eq!(value["schema"], 3);
+            assert_eq!(value["anchorCycleKey"], "weekly:1#0");
+            assert_eq!(value["anchorUsageAmount"], "4");
+        }
+        _ => panic!("expected Replace migration change for quota_probes v2"),
     }
     host.shutdown(task).await;
 }

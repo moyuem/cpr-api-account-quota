@@ -17,9 +17,18 @@ use crate::{
 
 pub const POLICY_SCHEMA_VERSION: u32 = 3;
 pub const LEDGER_SCHEMA_VERSION: u32 = 1;
-pub const PROBE_SCHEMA_VERSION: u32 = 2;
+pub const PROBE_SCHEMA_VERSION: u32 = 3;
 pub const MAX_WATERMARK_IDS: usize = 128;
 pub const MAX_TRACKED_RUNNING_IDS: usize = 128;
+
+/// 实测校准所需最小本地消费增量（0.01），避免极小样本放大舍入误差
+const MIN_CALIB_LOCAL_DELTA: AmountNano = AmountNano(10_000_000);
+/// 达到该本地消费增量（0.2）后滚动推进校准基线，确保上游改倍率时可及时跟进
+const ROLL_CALIB_LOCAL_DELTA: AmountNano = AmountNano(200_000_000);
+/// 实测倍率保留 4 位小数（100_000 nano = 0.0001）
+const RATIO_ROUND_STEP_NANO: u128 = 100_000;
+const EMPIRICAL_MIN_RATIO_NANO: u128 = 1_000_000; // 0.001
+const EMPIRICAL_MAX_RATIO_NANO: u128 = 1_000_000_000_000; // 1000.0
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -293,6 +302,14 @@ pub struct LedgerRecord {
     pub updated_at_ms: i64,
 }
 
+/// 探测时刻的本地周期锚点（用于余额锚定与实测倍率校准）
+#[derive(Debug, Clone, Copy)]
+pub struct ProbeAnchor<'a> {
+    pub cycle_key: &'a str,
+    pub usage_amount: AmountNano,
+    pub unknown_cost_requests: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeRecord {
@@ -316,6 +333,20 @@ pub struct ProbeRecord {
     pub anchor_cycle_key: Option<String>,
     #[serde(default)]
     pub anchor_usage_amount: Option<String>,
+    /// 由 Δ上游已用 ÷ Δ本地计价 实测反推出的真实综合倍率（优先于接口静态倍率）
+    #[serde(default)]
+    pub empirical_ratio: Option<String>,
+    #[serde(default)]
+    pub empirical_ratio_at_ms: Option<i64>,
+    /// 实测倍率校准基线（同一周期内累计 Δ本地计价 与 Δ上游已用）
+    #[serde(default)]
+    pub calib_cycle_key: Option<String>,
+    #[serde(default)]
+    pub calib_local_amount: Option<String>,
+    #[serde(default)]
+    pub calib_local_unknown_cost_requests: Option<u64>,
+    #[serde(default)]
+    pub calib_upstream_used: Option<String>,
 }
 
 impl ProbeRecord {
@@ -323,7 +354,7 @@ impl ProbeRecord {
     pub fn from_snapshot(
         account_id: String,
         snapshot: ProbeSnapshot,
-        anchor: Option<(&str, AmountNano)>,
+        anchor: Option<ProbeAnchor<'_>>,
         previous: Option<&Self>,
     ) -> Self {
         let sanitized = snapshot.sanitized();
@@ -356,8 +387,8 @@ impl ProbeRecord {
                 Some(bal.clone()),
                 Some(false),
                 Some(sanitized.probed_at_ms),
-                anchor.and_then(|(k, _)| clip_text(Some(k.to_owned()), 64)),
-                anchor.map(|(_, u)| u.to_decimal_string()),
+                anchor.and_then(|a| clip_text(Some(a.cycle_key.to_owned()), 64)),
+                anchor.map(|a| a.usage_amount.to_decimal_string()),
             )
         } else {
             previous.map_or((None, None, None, None, None), |p| {
@@ -371,6 +402,8 @@ impl ProbeRecord {
             })
         };
 
+        let calib = update_empirical_calibration(&sanitized, anchor, previous);
+
         Self {
             schema: PROBE_SCHEMA_VERSION,
             account_id,
@@ -383,17 +416,35 @@ impl ProbeRecord {
             last_good_balance_at_ms,
             anchor_cycle_key: clip_text(anchor_cycle_key, 64),
             anchor_usage_amount: anchor_usage_amount.and_then(|v| clip_amount(Some(v))),
+            empirical_ratio: calib.empirical_ratio.and_then(|v| clip_amount(Some(v))),
+            empirical_ratio_at_ms: calib.empirical_ratio_at_ms,
+            calib_cycle_key: clip_text(calib.calib_cycle_key, 64),
+            calib_local_amount: calib.calib_local_amount.and_then(|v| clip_amount(Some(v))),
+            calib_local_unknown_cost_requests: calib.calib_local_unknown_cost_requests,
+            calib_upstream_used: calib.calib_upstream_used.and_then(|v| clip_amount(Some(v))),
         }
     }
 
-    /// 用于折算的倍率：本次探测值优先，否则沿用最近一次成功值
+    /// 用于折算的倍率：实测校准倍率优先，其次本次接口探测值，最后沿用上次接口探测值
     #[must_use]
     pub fn effective_ratio(&self) -> Option<AmountNano> {
-        self.snapshot
-            .detected_ratio
+        self.empirical_ratio
             .as_deref()
+            .or(self.snapshot.detected_ratio.as_deref())
             .or(self.last_good_ratio.as_deref())
             .and_then(|raw| AmountNano::parse_decimal(raw).ok())
+    }
+
+    /// 当前生效倍率的来源标识
+    #[must_use]
+    pub fn effective_ratio_source(&self) -> Option<&str> {
+        if self.empirical_ratio.is_some() {
+            return Some("empirical:delta_used/delta_local");
+        }
+        self.snapshot
+            .ratio_source
+            .as_deref()
+            .or(self.last_good_ratio_source.as_deref())
     }
 
     /// 最近一次有效的上游无限额标记
@@ -428,4 +479,105 @@ impl ProbeRecord {
             .and_then(|raw| AmountNano::parse_decimal(raw).ok())
             .unwrap_or(AmountNano::ZERO)
     }
+}
+
+#[derive(Default)]
+struct CalibrationState {
+    empirical_ratio: Option<String>,
+    empirical_ratio_at_ms: Option<i64>,
+    calib_cycle_key: Option<String>,
+    calib_local_amount: Option<String>,
+    calib_local_unknown_cost_requests: Option<u64>,
+    calib_upstream_used: Option<String>,
+}
+
+fn update_empirical_calibration(
+    sanitized: &ProbeSnapshot,
+    anchor: Option<ProbeAnchor<'_>>,
+    previous: Option<&ProbeRecord>,
+) -> CalibrationState {
+    let mut state = previous.map_or_else(CalibrationState::default, |p| CalibrationState {
+        empirical_ratio: p.empirical_ratio.clone(),
+        empirical_ratio_at_ms: p.empirical_ratio_at_ms,
+        calib_cycle_key: p.calib_cycle_key.clone(),
+        calib_local_amount: p.calib_local_amount.clone(),
+        calib_local_unknown_cost_requests: p.calib_local_unknown_cost_requests,
+        calib_upstream_used: p.calib_upstream_used.clone(),
+    });
+
+    let Some(anchor) = anchor else {
+        return state;
+    };
+    let Some(up_now) = sanitized
+        .total_used
+        .as_deref()
+        .and_then(|raw| AmountNano::parse_decimal(raw).ok())
+    else {
+        return state;
+    };
+
+    let set_baseline = |state: &mut CalibrationState| {
+        state.calib_cycle_key = Some(anchor.cycle_key.to_owned());
+        state.calib_local_amount = Some(anchor.usage_amount.to_decimal_string());
+        state.calib_local_unknown_cost_requests = Some(anchor.unknown_cost_requests);
+        state.calib_upstream_used = Some(up_now.to_decimal_string());
+    };
+
+    let same_cycle = state.calib_cycle_key.as_deref() == Some(anchor.cycle_key);
+    let prev_local = state
+        .calib_local_amount
+        .as_deref()
+        .and_then(|raw| AmountNano::parse_decimal(raw).ok());
+    let prev_up = state
+        .calib_upstream_used
+        .as_deref()
+        .and_then(|raw| AmountNano::parse_decimal(raw).ok());
+    let prev_unknown = state.calib_local_unknown_cost_requests;
+
+    let (Some(base_local), Some(base_up), Some(base_unknown)) = (prev_local, prev_up, prev_unknown)
+    else {
+        set_baseline(&mut state);
+        return state;
+    };
+
+    if !same_cycle
+        || anchor.usage_amount < base_local
+        || up_now < base_up
+        || anchor.unknown_cost_requests < base_unknown
+    {
+        set_baseline(&mut state);
+        return state;
+    }
+
+    // 窗口内含无定价请求时本地计价偏低，跳过本次校准并推进基线
+    if anchor.unknown_cost_requests > base_unknown {
+        set_baseline(&mut state);
+        return state;
+    }
+
+    let delta_local = AmountNano(anchor.usage_amount.0 - base_local.0);
+    let delta_up = AmountNano(up_now.0 - base_up.0);
+    if delta_local < MIN_CALIB_LOCAL_DELTA || delta_up.is_zero() {
+        return state;
+    }
+
+    if let Some(raw_ratio) = delta_up.divide_by_ratio(delta_local)
+        && raw_ratio.0 >= EMPIRICAL_MIN_RATIO_NANO
+        && raw_ratio.0 <= EMPIRICAL_MAX_RATIO_NANO
+    {
+        let rounded = round_ratio_4dp(raw_ratio);
+        state.empirical_ratio = Some(rounded.to_decimal_string());
+        state.empirical_ratio_at_ms = Some(sanitized.probed_at_ms);
+    }
+
+    if delta_local >= ROLL_CALIB_LOCAL_DELTA {
+        set_baseline(&mut state);
+    }
+    state
+}
+
+fn round_ratio_4dp(ratio: AmountNano) -> AmountNano {
+    let rounded = ratio.0.saturating_add(RATIO_ROUND_STEP_NANO / 2) / RATIO_ROUND_STEP_NANO
+        * RATIO_ROUND_STEP_NANO;
+    AmountNano(rounded.clamp(EMPIRICAL_MIN_RATIO_NANO, EMPIRICAL_MAX_RATIO_NANO))
 }

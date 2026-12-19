@@ -67,6 +67,11 @@ pub struct ProbeSnapshotView {
     /// 按倍率实时折算出的生效金额上限（派生值，不持久化）
     pub adjusted_limit_amount: Option<String>,
     pub last_good_ratio: Option<String>,
+    /// 由 Δ上游已用 ÷ Δ本地计价 实测反推出的真实倍率
+    pub empirical_ratio: Option<String>,
+    /// 当前实际用于计算限额的倍率（实测优先于静态接口探测）
+    pub effective_ratio: Option<String>,
+    pub effective_ratio_source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,6 +179,9 @@ pub fn build_view(
             .ratio_adjusted_amount()
             .map(AmountNano::to_decimal_string),
         last_good_ratio: p.last_good_ratio.clone(),
+        empirical_ratio: p.empirical_ratio.clone(),
+        effective_ratio: p.effective_ratio().map(AmountNano::to_decimal_string),
+        effective_ratio_source: p.effective_ratio_source().map(str::to_owned),
     });
 
     AccountQuotaView {

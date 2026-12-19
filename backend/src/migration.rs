@@ -1,6 +1,6 @@
 //! `plugin.state.migrate`：
 //! - `account_quotas`：从 v1 / v2 迁移到 v3（保留策略、周期排期与原生停用标记）
-//! - `quota_probes`：从 v1 迁移到 v2（补齐探测点锚定字段，并清理旧版 100000000 哨兵值）
+//! - `quota_probes`：从 v1 / v2 迁移到 v3（补齐实测倍率校准字段，v1 顺带清理 100000000 哨兵值）
 
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
@@ -27,7 +27,7 @@ pub async fn handle_state_migrate(
         && matches!(req.from_schema_version, 1 | 2);
     let is_probe = req.namespace == PROBE_NAMESPACE
         && req.to_schema_version == PROBE_SCHEMA_VERSION
-        && req.from_schema_version == 1;
+        && matches!(req.from_schema_version, 1 | 2);
     if !is_policy && !is_probe {
         return Err(PluginFault::new(
             ErrorCode::InvalidInput,
@@ -77,29 +77,38 @@ pub fn migrate_probe_record(
     value: &Value,
     from_schema_version: u32,
 ) -> Result<Value, &'static str> {
-    if from_schema_version != 1 {
-        return Err("unsupported probe source schema version");
+    match from_schema_version {
+        1 => {
+            let old: ProbeRecord =
+                serde_json::from_value(value.clone()).map_err(|_| "invalid v1 probe record")?;
+            let mut snapshot = old.snapshot.clone();
+            let granted_sentinel = snapshot
+                .total_granted
+                .as_deref()
+                .and_then(|s| AmountNano::parse_decimal(s).ok())
+                .is_some_and(|v| v >= UNLIMITED_BILLING_SENTINEL);
+            let remaining_sentinel = snapshot
+                .remaining_balance
+                .as_deref()
+                .and_then(|s| AmountNano::parse_decimal(s).ok())
+                .is_some_and(|v| v >= UNLIMITED_BILLING_SENTINEL);
+            if snapshot.unlimited_quota == Some(true) || granted_sentinel || remaining_sentinel {
+                snapshot.unlimited_quota = Some(true);
+                snapshot.remaining_balance = None;
+                snapshot.total_granted = None;
+            }
+            let migrated =
+                ProbeRecord::from_snapshot(old.account_id.clone(), snapshot, None, Some(&old));
+            serde_json::to_value(&migrated).map_err(|_| "failed to encode v3 probe record")
+        }
+        2 => {
+            let mut record: ProbeRecord =
+                serde_json::from_value(value.clone()).map_err(|_| "invalid v2 probe record")?;
+            record.schema = PROBE_SCHEMA_VERSION;
+            serde_json::to_value(&record).map_err(|_| "failed to encode v3 probe record")
+        }
+        _ => Err("unsupported probe source schema version"),
     }
-    let old: ProbeRecord =
-        serde_json::from_value(value.clone()).map_err(|_| "invalid v1 probe record")?;
-    let mut snapshot = old.snapshot.clone();
-    let granted_sentinel = snapshot
-        .total_granted
-        .as_deref()
-        .and_then(|s| AmountNano::parse_decimal(s).ok())
-        .is_some_and(|v| v >= UNLIMITED_BILLING_SENTINEL);
-    let remaining_sentinel = snapshot
-        .remaining_balance
-        .as_deref()
-        .and_then(|s| AmountNano::parse_decimal(s).ok())
-        .is_some_and(|v| v >= UNLIMITED_BILLING_SENTINEL);
-    if snapshot.unlimited_quota == Some(true) || granted_sentinel || remaining_sentinel {
-        snapshot.unlimited_quota = Some(true);
-        snapshot.remaining_balance = None;
-        snapshot.total_granted = None;
-    }
-    let migrated = ProbeRecord::from_snapshot(old.account_id.clone(), snapshot, None, Some(&old));
-    serde_json::to_value(&migrated).map_err(|_| "failed to encode v2 probe record")
 }
 
 #[cfg(test)]
@@ -275,7 +284,7 @@ mod tests {
         });
         let migrated: ProbeRecord =
             serde_json::from_value(migrate_probe_record(&v1_normal, 1).unwrap()).unwrap();
-        assert_eq!(migrated.schema, 2);
+        assert_eq!(migrated.schema, 3);
         assert_eq!(migrated.last_good_balance.as_deref(), Some("12.5"));
         assert_eq!(migrated.last_good_unlimited_quota, Some(false));
         assert!(migrated.anchor_cycle_key.is_none());
@@ -302,12 +311,24 @@ mod tests {
         });
         let cleaned: ProbeRecord =
             serde_json::from_value(migrate_probe_record(&v1_sentinel, 1).unwrap()).unwrap();
-        assert_eq!(cleaned.schema, 2);
+        assert_eq!(cleaned.schema, 3);
         assert_eq!(cleaned.snapshot.unlimited_quota, Some(true));
         assert!(cleaned.snapshot.remaining_balance.is_none());
         assert!(cleaned.snapshot.total_granted.is_none());
         assert_eq!(cleaned.snapshot.total_used.as_deref(), Some("0.03476"));
         assert_eq!(cleaned.last_good_unlimited_quota, Some(true));
         assert!(cleaned.last_good_balance.is_none());
+
+        // v2 -> v3 保留既有锚点字段
+        let mut v2_with_anchor = serde_json::to_value(&migrated).unwrap();
+        v2_with_anchor["schema"] = json!(2);
+        v2_with_anchor["anchorCycleKey"] = json!("weekly:1#0");
+        v2_with_anchor["anchorUsageAmount"] = json!("4.5");
+        let v3: ProbeRecord =
+            serde_json::from_value(migrate_probe_record(&v2_with_anchor, 2).unwrap()).unwrap();
+        assert_eq!(v3.schema, 3);
+        assert_eq!(v3.anchor_cycle_key.as_deref(), Some("weekly:1#0"));
+        assert_eq!(v3.anchor_usage_amount.as_deref(), Some("4.5"));
+        assert!(v3.empirical_ratio.is_none());
     }
 }

@@ -570,11 +570,20 @@ function formatTime(ms: number | null): string {
             （已用 <span class="aq-mono">{{ account.probeSnapshot.totalUsed }}</span>）
           </template>
         </span>
-        <span v-if="account.probeSnapshot.detectedRatio" class="probe-kv">
+        <span v-if="account.probeSnapshot.empiricalRatio" class="probe-kv">
+          实测倍率：<strong class="aq-mono">{{ account.probeSnapshot.empiricalRatio }}x</strong>
+          <span class="probe-muted">
+            （实测校准<template v-if="account.probeSnapshot.detectedRatio && account.probeSnapshot.detectedRatio !== account.probeSnapshot.empiricalRatio"> · 接口 {{ account.probeSnapshot.detectedRatio }}x</template>）
+          </span>
+        </span>
+        <span v-else-if="account.probeSnapshot.detectedRatio" class="probe-kv">
           上游倍率：<strong class="aq-mono">{{ account.probeSnapshot.detectedRatio }}x</strong>
           <span v-if="account.probeSnapshot.ratioSource" class="probe-muted">
             （{{ account.probeSnapshot.ratioSource }}）
           </span>
+        </span>
+        <span v-else-if="account.probeSnapshot.totalUsed !== null" class="probe-kv probe-muted">
+          倍率：待消费 ≥ 0.01 后实测校准（当前默认 1x）
         </span>
         <span v-if="account.probeSnapshot.adjustedLimitAmount !== null" class="probe-adjusted">
           自动金额上限 → <strong class="aq-mono">{{ account.probeSnapshot.adjustedLimitAmount }}</strong>
@@ -662,7 +671,7 @@ function formatTime(ms: number | null): string {
               :placeholder="draft.autoAdjustLimitByRatio ? '已由上游余额 ÷ 倍率自动计算' : '例如 20 或 12.5'"
             />
             <span v-if="draft.autoAdjustLimitByRatio" class="field-hint">
-              已启用上游自动限额：生效上限 = 探测时刻已用 + 上游剩余余额 ÷ 上游倍率（未获取到倍率默认 1x）
+              已启用上游自动限额：生效上限 = 探测时刻已用 + 上游剩余余额 ÷ 倍率（优先使用实测反推倍率，未校准时取接口倍率或默认 1x）
             </span>
           </label>
 
@@ -707,7 +716,7 @@ function formatTime(ms: number | null): string {
           </label>
           <label class="checkbox-row">
             <input v-model="draft.autoAdjustLimitByRatio" type="checkbox" />
-            <span>按上游余额 ÷ 倍率自动计算金额上限（无需手填金额上限；未获取到倍率默认按 1x，采用探测点锚定避免消费缩水）</span>
+            <span>按上游余额 ÷ 倍率自动计算金额上限（无需手填金额上限；自动按 Δ上游已用 ÷ Δ本地计价 实测校准真实倍率，未校准时默认 1x）</span>
           </label>
           <span v-if="draft.autoAdjustLimitByRatio && draft.policyMode !== 'custom'" class="field-hint">
             提示：当前为「不限额」模式，仅展示探测到的余额与倍率；切换为「自定义限额」后才会自动应用金额上限。

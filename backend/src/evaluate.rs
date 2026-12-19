@@ -252,7 +252,7 @@ mod tests {
     use super::*;
     use crate::{
         ledger::LiveDelta,
-        model::{CustomQuotaPolicy, PendingUsageEvent, ProbeSnapshot, ProbeStatus},
+        model::{CustomQuotaPolicy, PendingUsageEvent, ProbeAnchor, ProbeSnapshot, ProbeStatus},
     };
 
     fn custom(amount: Option<&str>, requests: Option<u64>) -> PolicyRecord {
@@ -285,7 +285,11 @@ mod tests {
         ratio: Option<&str>,
         anchor: Option<(&str, &str)>,
     ) -> ProbeRecord {
-        let anchor_parsed = anchor.map(|(k, u)| (k, AmountNano::parse_decimal(u).unwrap()));
+        let anchor_parsed = anchor.map(|(k, u)| ProbeAnchor {
+            cycle_key: k,
+            usage_amount: AmountNano::parse_decimal(u).unwrap(),
+            unknown_cost_requests: 0,
+        });
         ProbeRecord::from_snapshot(
             "a".into(),
             ProbeSnapshot {
@@ -436,6 +440,74 @@ mod tests {
             "10"
         );
         assert_eq!(second.anchor_usage_for_cycle("k1").to_decimal_string(), "4");
+    }
+
+    #[test]
+    fn empirical_ratio_calibrates_from_deltas_and_overrides_static_ratio() {
+        let snap = |probed_at_ms: i64, used: &str, rem: Option<&str>, static_r: Option<&str>| {
+            ProbeSnapshot {
+                probed_at_ms,
+                status: ProbeStatus::Ok,
+                detected_vendor: Some("newapi".into()),
+                remaining_balance: rem.map(str::to_owned),
+                total_granted: None,
+                total_used: Some(used.into()),
+                unlimited_quota: Some(rem.is_none()),
+                detected_group: None,
+                detected_ratio: static_r.map(str::to_owned),
+                ratio_source: static_r.map(|_| "newapi:group_ratio[default]".into()),
+                message: None,
+            }
+        };
+        let anc = |u: &str, unk: u64| {
+            Some(ProbeAnchor {
+                cycle_key: "c1",
+                usage_amount: AmountNano::parse_decimal(u).unwrap(),
+                unknown_cost_requests: unk,
+            })
+        };
+
+        // 基线探测：本地 0，上游已用 0.10，静态返回 1x
+        let p0 = ProbeRecord::from_snapshot(
+            "a".into(),
+            snap(1_000, "0.1", Some("10"), Some("1")),
+            anc("0", 0),
+            None,
+        );
+        assert!(p0.empirical_ratio.is_none());
+        assert_eq!(p0.effective_ratio().unwrap().to_decimal_string(), "1");
+
+        // 本地消费 0.20（官方价），上游实际仅扣了 0.05（0.10 -> 0.15）=> 实测倍率 0.25x，覆盖静态 1x
+        let p1 = ProbeRecord::from_snapshot(
+            "a".into(),
+            snap(2_000, "0.15", Some("9.95"), Some("1")),
+            anc("0.2", 0),
+            Some(&p0),
+        );
+        assert_eq!(p1.empirical_ratio.as_deref(), Some("0.25"));
+        assert_eq!(p1.effective_ratio().unwrap().to_decimal_string(), "0.25");
+        assert_eq!(
+            p1.effective_ratio_source(),
+            Some("empirical:delta_used/delta_local")
+        );
+
+        // 含无定价请求的窗口不污染实测倍率，保持 0.25x
+        let p2 = ProbeRecord::from_snapshot(
+            "a".into(),
+            snap(3_000, "0.25", Some("9.85"), Some("1")),
+            anc("0.25", 1),
+            Some(&p1),
+        );
+        assert_eq!(p2.empirical_ratio.as_deref(), Some("0.25"));
+
+        // 后续在干净窗口（上游改 0.5x：本地 +0.20，上游 +0.10）自动跟进到 0.5x
+        let p3 = ProbeRecord::from_snapshot(
+            "a".into(),
+            snap(4_000, "0.35", Some("9.75"), Some("1")),
+            anc("0.45", 1),
+            Some(&p2),
+        );
+        assert_eq!(p3.empirical_ratio.as_deref(), Some("0.5"));
     }
 
     #[test]
