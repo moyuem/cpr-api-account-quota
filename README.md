@@ -39,9 +39,9 @@
 | 项目 | 说明 |
 | --- | --- |
 | 插件 ID | `cpr-community.api-account-quota` |
-| 插件版本 | `0.1.4` |
+| 插件版本 | `0.1.5` |
 | 清单 / 协议版本 | `manifestVersion: 2` / `protocolVersion: 7` |
-| 兼容宿主版本 | `codex-proxy-rs >=3.66.0-rc.4, <4.0.0` |
+| 兼容宿主版本 | `codex-proxy-rs >=3.68.0-rc.1, <4.0.0`（覆盖最新 `v3.68.0-rc.*` 与后续 `<4.0.0` 正式版） |
 | 固定 SDK / CLI 提交 | `f19b3c6b37fbbabc66afac32de264c6ed2e6a863` |
 | 预构建目标平台 | `x86_64-unknown-linux-gnu`（可按需自行交叉编译 ARM64 / macOS） |
 | 声明扩展能力 | `scheduler (v4)`、`observer (v2)`、`maintenance (v1)`、`management (v2)`、`command_line (v1)` |
@@ -136,7 +136,7 @@ codex-proxy-rs plugin <instance-id> sync
 
 ---
 
-## 架构说明（v0.1.4）
+## 架构说明（v0.1.5）
 
 - **状态拆分**：策略（含周期排期与原生停用标记）、对账账本、探测快照分别存放在三个命名空间，按变更频率独立写入；倍率折算后的金额上限是派生值，只在评估时计算，不回写用户策略。
 - **单写者**：每个插件实例只有一个进程，进程内缓存即权威视图；每个账号一把写锁，写入直接以缓存版本做 CAS，冲突时才回源。

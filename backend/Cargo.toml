@@ -1,6 +1,6 @@
 [package]
 name = "cpr-api-account-quota"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 publish = false
 rust-version = "1.99.1"
