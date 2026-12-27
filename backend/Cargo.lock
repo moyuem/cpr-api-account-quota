@@ -96,7 +96,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cpr-api-account-quota"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "gateway-plugin-sdk",
  "jsonschema",
@@ -157,7 +157,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 [[package]]
 name = "gateway-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=f19b3c6b37fbbabc66afac32de264c6ed2e6a863#f19b3c6b37fbbabc66afac32de264c6ed2e6a863"
+source = "git+https://github.com/zyycn/codex-proxy-rs.git?rev=b55c84cc09514687134e5ab42fb395e0614f6346#b55c84cc09514687134e5ab42fb395e0614f6346"
 dependencies = [
  "base64",
  "semver",
