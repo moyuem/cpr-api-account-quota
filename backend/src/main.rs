@@ -6,7 +6,7 @@ use gateway_plugin_sdk::{
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // stdin/stdout 是 RPC v7 协议通道，整个进程严禁向 stdout 打印任何内容
+    // stdin/stdout 是 RPC v9 协议通道，整个进程严禁向 stdout 打印任何内容
     let mut session = PluginSession::accept(
         tokio::io::stdin(),
         tokio::io::stdout(),

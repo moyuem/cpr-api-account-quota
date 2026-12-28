@@ -1,6 +1,6 @@
 param(
     [string]$Target = "x86_64-unknown-linux-gnu",
-    [string]$CprRev = "b55c84cc09514687134e5ab42fb395e0614f6346",
+    [string]$CprRev = "e110812fe1b6726459ce709ec11e7cb4f59c9643",
     [string]$RustToolchain = "1.99.1"
 )
 

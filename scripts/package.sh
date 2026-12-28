@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CPR_REV="${CPR_REV:-b55c84cc09514687134e5ab42fb395e0614f6346}"
+CPR_REV="${CPR_REV:-e110812fe1b6726459ce709ec11e7cb4f59c9643}"
 RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.1}"
 TARGET="${TARGET:-x86_64-unknown-linux-gnu}"
 BIN_NAME="cpr-api-account-quota"
