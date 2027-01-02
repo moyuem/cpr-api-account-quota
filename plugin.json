@@ -3,19 +3,19 @@
   "publisher": "cpr-community",
   "name": "api-account-quota",
   "displayName": "API 账号额度限制",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "description": "为 API Key 账号提供金额、Token 与请求数多维额度上限，支持自定义首周期、触顶自动停用、原生菜单联动重置，以及上游余额与倍率自动探测",
   "license": "Apache-2.0",
   "author": "cpr-community",
   "engines": {
-    "codex-proxy-rs": ">=3.70.0, <4.0.0"
+    "codex-proxy-rs": ">=3.72.0-rc.2, <4.0.0"
   },
   "main": "bin/cpr-api-account-quota",
   "runtime": "trustedProcess",
   "icon": "assets/icon.svg",
   "contributes": {
     "scheduler": {
-      "version": 4
+      "version": 6
     },
     "observer": {
       "version": 2

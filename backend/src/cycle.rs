@@ -235,5 +235,36 @@ mod tests {
             .expect("should roll on Jan 1 00:00 UTC+8");
         assert_eq!(next.start_ms, jan1_utc8);
         assert_eq!(next.next_reset_at_ms, Some(feb1_utc8));
+
+        // 跳过多个自然月（跨闰年 2 月）仍应推进到包含 now_ms 的当月
+        let mar15_2024_utc = days_from_civil(2024, 3, 15) * MS_PER_DAY;
+        let dec1_2023_utc = days_from_civil(2023, 12, 1) * MS_PER_DAY;
+        let jumped =
+            advance_cycle_if_due(CycleMode::Monthly, Some(dec1_2023_utc), mar15_2024_utc, 0)
+                .expect("should advance across multiple months");
+        assert_eq!(jumped.start_ms, days_from_civil(2024, 3, 1) * MS_PER_DAY);
+        assert_eq!(
+            jumped.next_reset_at_ms,
+            Some(days_from_civil(2024, 4, 1) * MS_PER_DAY)
+        );
+    }
+
+    #[test]
+    fn first_reset_at_takes_precedence_and_multi_period_daily_rolls() {
+        let anchor = 10_000_i64;
+        let explicit = anchor + 3_600_000;
+        let sched = schedule_initial_cycle(CycleMode::Daily, anchor, 0, Some(5), Some(explicit));
+        assert_eq!(sched.next_reset_at_ms, Some(explicit));
+
+        // 3 天半后到达，应直接跳过 3 个完整日周期
+        let rolled = advance_cycle_if_due(
+            CycleMode::Daily,
+            sched.next_reset_at_ms,
+            explicit + 3 * MS_PER_DAY + 500,
+            0,
+        )
+        .expect("should skip elapsed daily periods");
+        assert_eq!(rolled.start_ms, explicit + 3 * MS_PER_DAY);
+        assert_eq!(rolled.next_reset_at_ms, Some(explicit + 4 * MS_PER_DAY));
     }
 }

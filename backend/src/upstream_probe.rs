@@ -9,8 +9,6 @@ use crate::{
 };
 
 const DEFAULT_NEWAPI_QUOTA_PER_UNIT: u128 = 500_000;
-const MIN_RATIO_NANO: u128 = 1_000_000; // 0.001
-const MAX_RATIO_NANO: u128 = 1_000_000_000_000; // 1000.0
 /// One API / New API 在 OpenAI 兼容账单接口中以 100_000_000 表示无限额度令牌
 pub const UNLIMITED_BILLING_SENTINEL: AmountNano = AmountNano(100_000_000 * NANO_PER_UNIT);
 
@@ -40,11 +38,6 @@ struct ProbeOutcome {
     message: Option<String>,
 }
 
-#[must_use]
-pub const fn is_valid_ratio(ratio: AmountNano) -> bool {
-    ratio.0 >= MIN_RATIO_NANO && ratio.0 <= MAX_RATIO_NANO
-}
-
 /// 探测点锚定法计算生效金额上限：
 /// `生效金额上限 = 探测时刻周期已用 U(t_p) + 上游剩余余额 B(t_p) ÷ 倍率 r`
 /// 未探测到有效倍率时默认按 `1x` 计算；返回 `(生效上限, 使用倍率, 是否默认1x)`。
@@ -54,7 +47,7 @@ pub fn compute_anchored_upstream_limit(
     ratio: Option<AmountNano>,
     anchor_usage: AmountNano,
 ) -> Option<(AmountNano, AmountNano, bool)> {
-    let (effective_ratio, ratio_is_default) = match ratio.filter(|r| is_valid_ratio(*r)) {
+    let (effective_ratio, ratio_is_default) = match ratio.filter(|r| r.is_valid_ratio()) {
         Some(r) => (r, false),
         None => (AmountNano::ONE, true),
     };
@@ -72,29 +65,17 @@ pub async fn probe_upstream_account(
     now_ms: i64,
 ) -> ProbeSnapshot {
     if !account_enabled {
-        return ProbeSnapshot {
-            probed_at_ms: now_ms,
-            status: ProbeStatus::AccountDisabled,
-            detected_vendor: None,
-            remaining_balance: None,
-            total_granted: None,
-            total_used: None,
-            unlimited_quota: None,
-            detected_group: None,
-            detected_ratio: None,
-            ratio_source: None,
-            message: Some("账号当前已停用；受管账号代理探测仅对已启用账号可用".to_owned()),
-        };
+        return status_snapshot(
+            now_ms,
+            ProbeStatus::AccountDisabled,
+            "账号当前已停用；受管账号代理探测仅对已启用账号可用",
+        );
     }
 
     let cred = match get_account_credential(host, account_id).await {
         Ok(Some(c)) => c,
-        Ok(None) => {
-            return error_snapshot(now_ms, "账号不存在或已被删除");
-        }
-        Err(_) => {
-            return error_snapshot(now_ms, "无法读取账号凭据");
-        }
+        Ok(None) => return error_snapshot(now_ms, "账号不存在或已被删除"),
+        Err(_) => return error_snapshot(now_ms, "无法读取账号凭据"),
     };
 
     let Some(base_url) = cred
@@ -130,8 +111,6 @@ pub async fn probe_upstream_account(
         api_key,
         parsed: &parsed,
         group_hint: config.group_hint.as_deref(),
-        // 只要发起探测（无论定时还是手动点「查余额/倍率」），均同时尝试获取倍率
-        want_ratio: true,
         now_ms,
     };
 
@@ -177,7 +156,6 @@ struct ProbeHttpCtx<'a> {
     api_key: &'a str,
     parsed: &'a ParsedBaseUrl,
     group_hint: Option<&'a str>,
-    want_ratio: bool,
     now_ms: i64,
 }
 
@@ -283,40 +261,41 @@ async fn probe_newapi(ctx: &ProbeHttpCtx<'_>, explicit_vendor: bool) -> ProbeOut
 
     // 2. 查询 /api/pricing 获取分组倍率：先匿名请求（New API /api/pricing 公开），失败再带鉴权
     let mut got_ratio = false;
-    if ctx.want_ratio {
-        let group_lookup = ctx
-            .group_hint
-            .filter(|g| !g.trim().is_empty())
-            .or(out.detected_group.as_deref());
-        let pricing_origins: Vec<&str> = match matched_origin {
-            Some(o) => vec![o],
-            None => origins.clone(),
-        };
-        'pricing: for origin in pricing_origins {
-            let pricing_url = format!("{origin}/api/pricing");
-            for with_auth in [false, true] {
-                if let Ok((200, Some(pricing_body))) = ctx.get_json(&pricing_url, with_auth).await
-                    && let Some((ratio, source, resolved_group)) =
-                        parse_newapi_pricing_ratio(&pricing_body, group_lookup)
-                {
-                    out.detected_ratio = Some(ratio);
-                    out.ratio_source = Some(source);
-                    if out.detected_group.is_none() {
-                        out.detected_group = resolved_group;
-                    }
-                    if out.detected_vendor.is_none() {
-                        out.detected_vendor = Some("newapi".to_owned());
-                    }
-                    got_ratio = true;
-                    break 'pricing;
+    let group_lookup = ctx
+        .group_hint
+        .filter(|g| !g.trim().is_empty())
+        .or(out.detected_group.as_deref());
+    let pricing_origins: Vec<&str> = match matched_origin {
+        Some(o) => vec![o],
+        None => origins.clone(),
+    };
+    'pricing: for origin in pricing_origins {
+        let pricing_url = format!("{origin}/api/pricing");
+        for with_auth in [false, true] {
+            if let Ok((200, Some(pricing_body))) = ctx.get_json(&pricing_url, with_auth).await
+                && let Some((ratio, source, resolved_group)) =
+                    parse_newapi_pricing_ratio(&pricing_body, group_lookup)
+            {
+                out.detected_ratio = Some(ratio);
+                out.ratio_source = Some(source);
+                if out.detected_group.is_none() {
+                    out.detected_group = resolved_group;
                 }
+                if out.detected_vendor.is_none() {
+                    out.detected_vendor = Some("newapi".to_owned());
+                }
+                got_ratio = true;
+                break 'pricing;
             }
         }
     }
 
     // 3. 若 /api/usage/token/ 未开启或失败，但已命中 /api/pricing 或用户显式指定 New API，
     //    继续查询兼容账单接口 /dashboard/billing/subscription 补齐余额与无限额识别
-    if !got_balance && (got_ratio || explicit_vendor) && fill_openai_billing(ctx, &mut out).await {
+    if !got_balance
+        && (got_ratio || explicit_vendor)
+        && fill_openai_billing(ctx, &mut out).await == BillingProbe::Ok
+    {
         out.detected_vendor = Some("newapi".to_owned());
         got_balance = true;
     }
@@ -369,7 +348,7 @@ async fn probe_sub2api_or_cpr(ctx: &ProbeHttpCtx<'_>, prefer_cpr: bool) -> Probe
     }
 
     // 若未在 /v1/usage 中拿到 rate_multiplier，再尝试 Sub2API 账单探测路径 /v1/sub2api/billing
-    if !prefer_cpr && ctx.want_ratio && out.detected_ratio.is_none() {
+    if !prefer_cpr && out.detected_ratio.is_none() {
         let billing_url = format!("{}/sub2api/billing", ctx.parsed.api_prefix);
         if let Ok((200, Some(billing_body))) = ctx.get_json(&billing_url, true).await
             && let Some((ratio, source)) =
@@ -403,14 +382,23 @@ async fn probe_sub2api_or_cpr(ctx: &ProbeHttpCtx<'_>, prefer_cpr: bool) -> Probe
     }
 }
 
-async fn fill_openai_billing(ctx: &ProbeHttpCtx<'_>, out: &mut ProbeOutcome) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BillingProbe {
+    Ok,
+    AuthDenied,
+    Failed,
+}
+
+async fn fill_openai_billing(ctx: &ProbeHttpCtx<'_>, out: &mut ProbeOutcome) -> BillingProbe {
     let sub_url = format!("{}/dashboard/billing/subscription", ctx.parsed.api_prefix);
-    let Ok((200, Some(body))) = ctx.get_json(&sub_url, true).await else {
-        return false;
+    let body = match ctx.get_json(&sub_url, true).await {
+        Ok((200, Some(body))) => body,
+        Ok((401 | 403, _)) => return BillingProbe::AuthDenied,
+        _ => return BillingProbe::Failed,
     };
     let Some(limit) = extract_amount_field(&body, &["hard_limit_usd", "system_hard_limit_usd"])
     else {
-        return false;
+        return BillingProbe::Failed;
     };
     apply_openai_billing_subscription(limit, out);
 
@@ -431,7 +419,7 @@ async fn fill_openai_billing(ctx: &ProbeHttpCtx<'_>, out: &mut ProbeOutcome) -> 
             out.remaining_balance = Some(AmountNano(limit.0.saturating_sub(used.0)));
         }
     }
-    true
+    BillingProbe::Ok
 }
 
 fn apply_openai_billing_subscription(limit: AmountNano, out: &mut ProbeOutcome) {
@@ -450,19 +438,17 @@ fn apply_openai_billing_subscription(limit: AmountNano, out: &mut ProbeOutcome) 
 
 async fn probe_openai_billing(ctx: &ProbeHttpCtx<'_>) -> ProbeOutcome {
     let mut out = ProbeOutcome::default();
-    if fill_openai_billing(ctx, &mut out).await {
-        out.detected_vendor = Some(if ctx.parsed.is_openai_official {
-            "openai".to_owned()
-        } else {
-            "openai_compat".to_owned()
-        });
-        out.status = Some(ProbeStatus::Ok);
-        return out;
-    }
-
-    if ctx.parsed.is_openai_official {
-        let sub_url = format!("{}/dashboard/billing/subscription", ctx.parsed.api_prefix);
-        if let Ok((401 | 403, _)) = ctx.get_json(&sub_url, true).await {
+    match fill_openai_billing(ctx, &mut out).await {
+        BillingProbe::Ok => {
+            out.detected_vendor = Some(if ctx.parsed.is_openai_official {
+                "openai".to_owned()
+            } else {
+                "openai_compat".to_owned()
+            });
+            out.status = Some(ProbeStatus::Ok);
+            return out;
+        }
+        BillingProbe::AuthDenied if ctx.parsed.is_openai_official => {
             return ProbeOutcome {
                 status: Some(ProbeStatus::Unsupported),
                 detected_vendor: Some("openai".to_owned()),
@@ -472,6 +458,7 @@ async fn probe_openai_billing(ctx: &ProbeHttpCtx<'_>) -> ProbeOutcome {
                 ..ProbeOutcome::default()
             };
         }
+        BillingProbe::AuthDenied | BillingProbe::Failed => {}
     }
 
     ProbeOutcome {
@@ -490,11 +477,10 @@ async fn probe_openai_billing(ctx: &ProbeHttpCtx<'_>) -> ProbeOutcome {
     }
 }
 
-#[must_use]
-pub fn error_snapshot(now_ms: i64, message: &str) -> ProbeSnapshot {
+fn status_snapshot(now_ms: i64, status: ProbeStatus, message: &str) -> ProbeSnapshot {
     ProbeSnapshot {
         probed_at_ms: now_ms,
-        status: ProbeStatus::Error,
+        status,
         detected_vendor: None,
         remaining_balance: None,
         total_granted: None,
@@ -507,8 +493,14 @@ pub fn error_snapshot(now_ms: i64, message: &str) -> ProbeSnapshot {
     }
 }
 
+#[must_use]
+pub fn error_snapshot(now_ms: i64, message: &str) -> ProbeSnapshot {
+    status_snapshot(now_ms, ProbeStatus::Error, message)
+}
+
 fn parse_base_url(raw: &str) -> Option<ParsedBaseUrl> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let without_suffix = raw.trim().split(['?', '#']).next()?;
+    let trimmed = without_suffix.trim_end_matches('/');
     let (scheme, rest) = trimmed.split_once("://")?;
     if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
         return None;
@@ -825,18 +817,7 @@ fn extract_sub2api_multiplier(root: &Value, prefix: &str) -> Option<(AmountNano,
 }
 
 fn parse_positive_ratio_value(val: &Value) -> Option<AmountNano> {
-    let parsed = match val {
-        Value::String(s) => AmountNano::parse_decimal(s).ok()?,
-        Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                AmountNano::parse_decimal(&u.to_string()).ok()?
-            } else {
-                AmountNano::from_f64_non_negative(n.as_f64()?)?
-            }
-        }
-        _ => return None,
-    };
-    (parsed.0 >= MIN_RATIO_NANO && parsed.0 <= MAX_RATIO_NANO).then_some(parsed)
+    AmountNano::from_json_value(val).filter(|r| r.is_valid_ratio())
 }
 
 fn extract_amount_field(body: &Value, keys: &[&str]) -> Option<AmountNano> {
@@ -848,23 +829,9 @@ fn extract_amount_field_map(
     map: &serde_json::Map<String, Value>,
     keys: &[&str],
 ) -> Option<AmountNano> {
-    for &key in keys {
-        let Some(val) = map.get(key) else {
-            continue;
-        };
-        let parsed = match val {
-            Value::String(s) => AmountNano::parse_decimal(s).ok(),
-            Value::Number(n) => n
-                .as_u64()
-                .and_then(|u| AmountNano::parse_decimal(&u.to_string()).ok())
-                .or_else(|| n.as_f64().and_then(AmountNano::from_f64_non_negative)),
-            _ => None,
-        };
-        if parsed.is_some() {
-            return parsed;
-        }
-    }
-    None
+    keys.iter()
+        .filter_map(|key| map.get(*key))
+        .find_map(AmountNano::from_json_value)
 }
 
 fn json_non_negative_u128(val: Option<&Value>) -> Option<u128> {
@@ -905,11 +872,25 @@ mod tests {
     fn parses_base_urls_cleanly() {
         let p = parse_base_url("https://relay.example.com/v1/").unwrap();
         assert_eq!(p.site_origin, "https://relay.example.com");
+        assert_eq!(p.root_origin, "https://relay.example.com");
         assert_eq!(p.api_prefix, "https://relay.example.com/v1");
         assert!(!p.is_openai_official);
 
+        let sub =
+            parse_base_url("https://relay.example.com/gw/v1/chat/completions?foo=1#bar").unwrap();
+        assert_eq!(sub.site_origin, "https://relay.example.com/gw");
+        assert_eq!(sub.root_origin, "https://relay.example.com");
+        assert_eq!(sub.api_prefix, "https://relay.example.com/gw/v1");
+
+        let resp = parse_base_url("https://relay.example.com/v1/responses").unwrap();
+        assert_eq!(resp.site_origin, "https://relay.example.com");
+        assert_eq!(resp.api_prefix, "https://relay.example.com/v1");
+
         let oai = parse_base_url("https://api.openai.com/v1").unwrap();
         assert!(oai.is_openai_official);
+
+        assert!(parse_base_url("ftp://relay.example.com/v1").is_none());
+        assert!(parse_base_url("https://user@relay.example.com/v1").is_none());
     }
 
     #[test]
@@ -932,6 +913,15 @@ mod tests {
         assert_eq!(out.remaining_balance.unwrap().to_decimal_string(), "7.5");
         assert_eq!(out.detected_group.as_deref(), Some("vip"));
 
+        assert_eq!(
+            extract_quota_per_unit(&json!({ "data": { "quota_per_unit": 500_000 } })),
+            Some(500_000)
+        );
+        assert_eq!(
+            extract_quota_per_unit(&json!({ "quota_per_unit": 1000.0 })),
+            Some(1000)
+        );
+
         let pricing = json!({
             "group_ratio": {
                 "default": 1,
@@ -943,6 +933,52 @@ mod tests {
         assert_eq!(ratio.to_decimal_string(), "0.5");
         assert_eq!(source, "newapi:group_ratio[vip]");
         assert_eq!(grp.as_deref(), Some("vip"));
+    }
+
+    #[test]
+    fn parses_cpr_and_sub2api_subscription_usage_and_dates() {
+        let cpr_resp = json!({
+            "daily": { "used": "1.2", "total": "5", "remaining": "3.8" },
+            "weekly": { "used": "4", "total": "20", "remaining": "16" }
+        });
+        let mut cpr_out = ProbeOutcome::default();
+        assert!(parse_cpr_usage(&cpr_resp, &mut cpr_out));
+        assert_eq!(cpr_out.total_granted.unwrap().to_decimal_string(), "20");
+        assert_eq!(cpr_out.total_used.unwrap().to_decimal_string(), "4");
+        assert_eq!(cpr_out.remaining_balance.unwrap().to_decimal_string(), "16");
+        assert_eq!(cpr_out.unlimited_quota, Some(false));
+
+        let sub_resp = json!({
+            "data": {
+                "subscription": {
+                    "monthly_limit": "50",
+                    "monthly_used": "12.5",
+                    "monthly_remaining": "37.5"
+                },
+                "group": { "name": "pro", "rate_multiplier": "0.8" }
+            }
+        });
+        let mut sub_out = ProbeOutcome::default();
+        assert!(parse_sub2api_usage(&sub_resp, &mut sub_out));
+        assert_eq!(sub_out.total_granted.unwrap().to_decimal_string(), "50");
+        assert_eq!(sub_out.total_used.unwrap().to_decimal_string(), "12.5");
+        assert_eq!(
+            sub_out.remaining_balance.unwrap().to_decimal_string(),
+            "37.5"
+        );
+        assert_eq!(sub_out.detected_group.as_deref(), Some("pro"));
+        assert_eq!(sub_out.detected_ratio.unwrap().to_decimal_string(), "0.8");
+        assert_eq!(
+            sub_out.ratio_source.as_deref(),
+            Some("sub2api:usage:group.rate_multiplier")
+        );
+
+        // 2027-01-02 UTC -> end_date 2027-01-03, start_date 90 days prior = 2026-10-05
+        let jan2_2027 = crate::cycle::days_from_civil(2027, 1, 2) * MS_PER_DAY;
+        assert_eq!(
+            utc_date_range(jan2_2027, 90),
+            ("2026-10-05".to_owned(), "2027-01-03".to_owned())
+        );
     }
 
     #[test]

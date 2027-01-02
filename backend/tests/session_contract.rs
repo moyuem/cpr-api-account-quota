@@ -3,17 +3,18 @@
 use std::collections::BTreeMap;
 
 use cpr_api_account_quota::{
-    PLUGIN_ID, config::PluginConfig, engine::now_utc_ms, manifest, plugin_with_config,
+    AUTHOR_MANIFEST_BYTES, PLUGIN_ID, PluginConfig, manifest, now_utc_ms, plugin_with_config,
 };
 use gateway_plugin_sdk::{
     CallContext, ErrorCode, Frame, Handshake, Message, PROTOCOL_VERSION, PluginFault, SendState,
     Stage,
     call::{
         host::{
-            self, AccountHttpRequest, AuthCredential, AuthGetRequest, AuthListResult,
-            AuthRuntimeAccount, CredentialFacts, HttpResponse as ManagedHttpResponse, LogResult,
-            StateGetRequest, StateGetResult, StateMigrationRecord, StateMigrationRequest,
-            StateMigrationResult, StatePutRequest, StatePutResult, StateRecord,
+            self, AccountHttpRequest, AuthCredential, AuthGetRequest, AuthListRequest,
+            AuthListResult, AuthRuntimeAccount, CredentialFacts,
+            HttpResponse as ManagedHttpResponse, LogResult, StateGetRequest, StateGetResult,
+            StateMigrationRecord, StateMigrationRequest, StateMigrationResult, StatePutRequest,
+            StatePutResult, StateRecord,
         },
         management::{
             CommandInvocation, CommandRegistration, CommandResult, CommandValue,
@@ -26,7 +27,7 @@ use gateway_plugin_sdk::{
         },
         policy::{
             AccountScheduleCandidate, AccountScheduleDecision, AccountScheduleRequest,
-            AccountScheduleRole,
+            AccountScheduleRole, AccountScheduleRule,
         },
         registration::Registration,
         services::{
@@ -304,8 +305,19 @@ impl MockHost {
                 }
             }
             host::AUTH_LIST => {
+                let req: AuthListRequest = serde_json::from_slice(&payload).unwrap();
+                let accounts = self
+                    .accounts
+                    .values()
+                    .filter(|a| {
+                        req.provider_id
+                            .as_deref()
+                            .is_none_or(|p| a.provider_id == p)
+                    })
+                    .cloned()
+                    .collect();
                 let list = AuthListResult {
-                    accounts: self.accounts.values().cloned().collect(),
+                    accounts,
                     next_cursor: None,
                 };
                 Self::ok(cb_id, json!({}), serde_json::to_vec(&list).unwrap())
@@ -453,6 +465,11 @@ impl MockHost {
                         Some(f) => Ok(serde_json::to_value(UsageRecord {
                             id: f.id.clone(),
                             data: f.data.clone(),
+                            provider_origin: f.provider_origin.clone(),
+                            provider_instance_id: f.provider_instance_id.clone(),
+                            provider_operation: f.provider_operation.clone(),
+                            client_status_code: Some(200),
+                            upstream_status_code: Some(200),
                             billing_snapshot: None,
                             provider_observation: None,
                         })
@@ -515,11 +532,22 @@ impl MockHost {
     }
 
     async fn schedule(&mut self, ids: &[&str]) -> AccountScheduleDecision {
+        let candidates: Vec<_> = ids
+            .iter()
+            .map(|id| (*id, AccountScheduleRole::Ordinary))
+            .collect();
+        self.schedule_with_roles(&candidates).await
+    }
+
+    async fn schedule_with_roles(
+        &mut self,
+        candidates: &[(&str, AccountScheduleRole)],
+    ) -> AccountScheduleDecision {
         let (res, _) = self
             .call(
                 "policy.schedule_account",
                 Stage::Scheduling,
-                serde_json::to_value(sample_schedule_req(ids)).unwrap(),
+                serde_json::to_value(sample_schedule_req(candidates)).unwrap(),
                 Vec::new(),
             )
             .await;
@@ -585,8 +613,7 @@ fn author_manifest_and_default_config_are_single_sourced() {
     assert_eq!(parsed.state[2].schema_version, 3);
     assert_eq!(parsed.state[2].migrates_from, vec![1, 2]);
 
-    let raw: Value =
-        serde_json::from_slice(cpr_api_account_quota::manifest::AUTHOR_MANIFEST_BYTES).unwrap();
+    let raw: Value = serde_json::from_slice(AUTHOR_MANIFEST_BYTES).unwrap();
     let mut defaults = Map::new();
     for (key, prop) in raw["configurationSchema"]["properties"]
         .as_object()
@@ -602,8 +629,7 @@ fn author_manifest_and_default_config_are_single_sourced() {
 
 #[test]
 fn v0_1_0_configuration_upgrades_cleanly_under_current_schema() {
-    let raw: Value =
-        serde_json::from_slice(cpr_api_account_quota::manifest::AUTHOR_MANIFEST_BYTES).unwrap();
+    let raw: Value = serde_json::from_slice(AUTHOR_MANIFEST_BYTES).unwrap();
     let validator = jsonschema::validator_for(&raw["configurationSchema"])
         .expect("configuration schema must compile");
 
@@ -736,7 +762,7 @@ async fn end_to_end_quota_lifecycle() {
     );
     assert_eq!(
         host.schedule(&["acct_api_1", "acct_oauth_1"]).await,
-        AccountScheduleDecision::Delegate
+        AccountScheduleDecision::Delegate { rules: Vec::new() }
     );
 
     // 3.5 上游余额按 0.5x 扣掉 7.5（剩 2.5，total_used 从 2.0 增至 9.5）后再次探测：
@@ -783,8 +809,10 @@ async fn end_to_end_quota_lifecycle() {
     );
     assert_eq!(
         host.schedule(&["acct_api_1", "acct_oauth_1"]).await,
-        AccountScheduleDecision::DelegateFiltered {
-            exclude_account_ids: vec!["acct_api_1".into()]
+        AccountScheduleDecision::Delegate {
+            rules: vec![AccountScheduleRule::Exclude {
+                account_id: "acct_api_1".into(),
+            }],
         }
     );
 
@@ -877,10 +905,14 @@ async fn end_to_end_quota_lifecycle() {
     );
     assert!(host.accounts["acct_api_1"].enabled);
     // 调度过滤仍然生效
-    assert!(matches!(
+    assert_eq!(
         host.schedule(&["acct_api_1"]).await,
-        AccountScheduleDecision::DelegateFiltered { .. }
-    ));
+        AccountScheduleDecision::Delegate {
+            rules: vec![AccountScheduleRule::Exclude {
+                account_id: "acct_api_1".into(),
+            }],
+        }
+    );
 
     // 9. 切换为手动上限 100 → 不再触顶，调度放行
     let (status, _) = host
@@ -899,7 +931,7 @@ async fn end_to_end_quota_lifecycle() {
     assert_eq!(status, 200);
     assert_eq!(
         host.schedule(&["acct_api_1"]).await,
-        AccountScheduleDecision::Delegate
+        AccountScheduleDecision::Delegate { rules: Vec::new() }
     );
 
     // 10. 全量同步与维护互斥：管理页全量同步正常返回报告
@@ -1100,8 +1132,10 @@ async fn cold_start_scheduler_loads_state_and_running_requests_are_tracked() {
     // 首轮对账前，调度器有界加载缓存后即可拦截
     assert_eq!(
         host.schedule(&["acct"]).await,
-        AccountScheduleDecision::DelegateFiltered {
-            exclude_account_ids: vec!["acct".into()]
+        AccountScheduleDecision::Delegate {
+            rules: vec![AccountScheduleRule::Exclude {
+                account_id: "acct".into(),
+            }],
         }
     );
 
@@ -1135,8 +1169,190 @@ async fn cold_start_scheduler_loads_state_and_running_requests_are_tracked() {
 }
 
 #[tokio::test]
-async fn state_migrate_v2_to_v3_via_session() {
+async fn pinned_session_toggle_single_sync_and_cli_commands() {
+    let config = PluginConfig {
+        enforce_on_pinned_session: false,
+        ..PluginConfig::default()
+    };
+    let (mut host, task) = MockHost::start(config).await;
+    host.insert_account("acct_oai", "openai", "api_key", true);
+    host.insert_account("acct_xai", "xai", "api_key", true);
+    mock_newapi_upstream(&mut host);
+
+    let res = host
+        .cli(
+            "set-limit",
+            &[
+                ("account-id", CommandValue::String("acct_oai".into())),
+                ("mode", CommandValue::String("custom".into())),
+                ("max-requests", CommandValue::Int64(1)),
+            ],
+        )
+        .await;
+    assert_eq!(res.exit_code, 0, "{}", res.stderr);
+
+    // 触顶后自动停用原生账号
+    let t = u64::try_from(now_utc_ms()).unwrap() + 50;
+    host.observe(sample_completed("r_pin", "acct_oai", t, "0.5", 100))
+        .await;
+    assert!(!host.accounts["acct_oai"].enabled);
+
+    // enforce_on_pinned_session=false：Pinned 候选放行，Ordinary 候选被排除
+    assert_eq!(
+        host.schedule_with_roles(&[
+            ("acct_oai", AccountScheduleRole::Pinned),
+            ("acct_xai", AccountScheduleRole::Ordinary),
+        ])
+        .await,
+        AccountScheduleDecision::Delegate { rules: Vec::new() }
+    );
+    assert_eq!(
+        host.schedule_with_roles(&[("acct_oai", AccountScheduleRole::Ordinary)])
+            .await,
+        AccountScheduleDecision::Delegate {
+            rules: vec![AccountScheduleRule::Exclude {
+                account_id: "acct_oai".into(),
+            }],
+        }
+    );
+
+    // 管理页手动启用触顶账号：清除插件停用标记并设置本周期 nativeOverride
+    let (status, body) = host
+        .management(
+            "POST",
+            "api/accounts/toggle",
+            Some(json!({ "accountId": "acct_oai", "enabled": true })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["account"]["enabled"], true);
+    assert_eq!(body["account"]["autoDisabledByPlugin"], false);
+    assert_eq!(body["account"]["nativeOverride"], true);
+
+    // 单账号对账（管理页 + CLI）
+    let (sync_status, sync_body) = host
+        .management(
+            "POST",
+            "api/accounts/sync",
+            Some(json!({ "accountId": "acct_oai" })),
+        )
+        .await;
+    assert_eq!(sync_status, 200, "{sync_body}");
+    assert_eq!(sync_body["report"]["checkedAccounts"], 1);
+
+    // CLI list --provider + --exceeded-only
+    let list_oai = host
+        .cli(
+            "list",
+            &[
+                ("provider", CommandValue::String("openai".into())),
+                ("exceeded-only", CommandValue::Bool(true)),
+            ],
+        )
+        .await;
+    assert_eq!(list_oai.exit_code, 0, "{}", list_oai.stderr);
+    let parsed_list: Value = serde_json::from_str(&list_oai.stdout).unwrap();
+    assert_eq!(parsed_list["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed_list["accounts"][0]["accountId"], "acct_oai");
+
+    let list_xai = host
+        .cli(
+            "list",
+            &[
+                ("provider", CommandValue::String("xai".into())),
+                ("exceeded-only", CommandValue::Bool(true)),
+            ],
+        )
+        .await;
+    assert_eq!(list_xai.exit_code, 0, "{}", list_xai.stderr);
+    let parsed_xai: Value = serde_json::from_str(&list_xai.stdout).unwrap();
+    assert!(parsed_xai["accounts"].as_array().unwrap().is_empty());
+
+    // CLI probe & sync & set-limit --mode unlimited
+    let probe_res = host
+        .cli(
+            "probe",
+            &[("account-id", CommandValue::String("acct_oai".into()))],
+        )
+        .await;
+    assert_eq!(probe_res.exit_code, 0, "{}", probe_res.stderr);
+    let probe_json: Value = serde_json::from_str(&probe_res.stdout).unwrap();
+    assert_eq!(probe_json["probeSnapshot"]["detectedVendor"], "newapi");
+
+    let sync_res = host
+        .cli(
+            "sync",
+            &[("account-id", CommandValue::String("acct_oai".into()))],
+        )
+        .await;
+    assert_eq!(sync_res.exit_code, 0, "{}", sync_res.stderr);
+
+    let unlim_res = host
+        .cli(
+            "set-limit",
+            &[
+                ("account-id", CommandValue::String("acct_oai".into())),
+                ("mode", CommandValue::String("unlimited".into())),
+            ],
+        )
+        .await;
+    assert_eq!(unlim_res.exit_code, 0, "{}", unlim_res.stderr);
+    let unlim_json: Value = serde_json::from_str(&unlim_res.stdout).unwrap();
+    assert_eq!(unlim_json["policyMode"], "unlimited");
+    assert_eq!(unlim_json["exceeded"], false);
+
+    host.shutdown(task).await;
+}
+
+#[tokio::test]
+async fn state_migrate_v1_and_v2_to_v3_via_session() {
     let (mut host, task) = MockHost::start(PluginConfig::default()).await;
+
+    // 1. account_quotas v1 -> v3（v0.1.0 升级）
+    let v1_req = StateMigrationRequest {
+        namespace: POLICY_NS.into(),
+        from_schema_version: 1,
+        to_schema_version: 3,
+        records: vec![StateMigrationRecord {
+            key: "acct_v1".into(),
+            version: 1,
+            value: json!({
+                "schema": 1,
+                "accountId": "acct_v1",
+                "policyMode": "custom",
+                "customPolicy": { "cycle": "weekly", "maxCostUsd": "12.5", "maxTotalTokens": 1000, "maxRequests": null, "stopPercent": 90 },
+                "cycleStartedAtMs": 1_700_000_000_000_i64,
+                "cycleKey": "weekly:2023-11-13",
+                "lastResetAtMs": 1_700_000_000_000_i64,
+                "lastResetReason": "manual_plugin",
+                "resetCount": 2,
+                "autoDisabledByPlugin": true,
+                "autoDisabledAtMs": 1_700_000_100_000_i64,
+                "updatedAtMs": 1_700_000_100_000_i64
+            }),
+        }],
+    };
+    let (_, v1_bytes) = host
+        .call(
+            "plugin.state.migrate",
+            Stage::Configuration,
+            json!({}),
+            serde_json::to_vec(&v1_req).unwrap(),
+        )
+        .await;
+    let v1_result: StateMigrationResult = serde_json::from_slice(&v1_bytes).unwrap();
+    assert_eq!(v1_result.changes.len(), 1);
+    match &v1_result.changes[0] {
+        gateway_plugin_sdk::call::host::StateMigrationChange::Replace { key, value } => {
+            assert_eq!(key, "acct_v1");
+            assert_state_matches_schema(POLICY_NS, value);
+            assert_eq!(value["customPolicy"]["maxAmount"], "12.5");
+            assert!(value["cycle"]["nextResetAtMs"].is_i64());
+        }
+        _ => panic!("expected Replace migration change for v1"),
+    }
+
+    // 2. account_quotas v2 -> v3
     let req = StateMigrationRequest {
         namespace: POLICY_NS.into(),
         from_schema_version: 2,
@@ -1181,7 +1397,7 @@ async fn state_migrate_v2_to_v3_via_session() {
         _ => panic!("expected a Replace migration change"),
     }
 
-    // 同步验证 quota_probes v1 -> v3（v0.1.1 / v0.1.2 升级至 v0.1.4）
+    // 同步验证 quota_probes v1 -> v3（v0.1.1 / v0.1.2 升级至 v0.1.4+）
     let probe_req = StateMigrationRequest {
         namespace: "quota_probes".into(),
         from_schema_version: 1,
@@ -1261,7 +1477,7 @@ async fn state_migrate_v2_to_v3_via_session() {
         }
     }
 
-    // 同步验证 quota_probes v2 -> v3（v0.1.3 升级至 v0.1.4，保留既有锚点）
+    // 同步验证 quota_probes v2 -> v3（v0.1.3 升级至 v0.1.4+，保留既有锚点）
     let probe_v2_req = StateMigrationRequest {
         namespace: "quota_probes".into(),
         from_schema_version: 2,
@@ -1321,8 +1537,7 @@ async fn state_migrate_v2_to_v3_via_session() {
 
 /// 按 plugin.json 中对应命名空间的 schema 与单值上限校验写入值（模拟宿主行为）
 fn assert_state_matches_schema(namespace: &str, value: &Value) {
-    let raw: Value =
-        serde_json::from_slice(cpr_api_account_quota::manifest::AUTHOR_MANIFEST_BYTES).unwrap();
+    let raw: Value = serde_json::from_slice(AUTHOR_MANIFEST_BYTES).unwrap();
     let state = raw["state"]
         .as_array()
         .unwrap()
@@ -1416,6 +1631,9 @@ fn usage_fact(
                 currency: "USD".into(),
             },
         },
+        provider_origin: None,
+        provider_instance_id: None,
+        provider_operation: None,
         user_agent: None,
         reasoning_effort: None,
         subagent_kind: None,
@@ -1477,18 +1695,18 @@ fn sample_completed(
     }
 }
 
-fn sample_schedule_req(account_ids: &[&str]) -> AccountScheduleRequest {
+fn sample_schedule_req(candidates: &[(&str, AccountScheduleRole)]) -> AccountScheduleRequest {
     AccountScheduleRequest {
         request_id: "sched_req_1".to_owned(),
         attempt_index: 1,
         provider: "openai".to_owned(),
         model: Some("gpt-5".to_owned()),
-        candidates: account_ids
+        candidates: candidates
             .iter()
-            .map(|id| AccountScheduleCandidate {
+            .map(|(id, role)| AccountScheduleCandidate {
                 account_id: (*id).to_owned(),
-                session_bound: false,
-                role: AccountScheduleRole::Ordinary,
+                session_bound: *role == AccountScheduleRole::Pinned,
+                role: *role,
                 available: true,
                 weight: 10,
                 in_flight: 0,

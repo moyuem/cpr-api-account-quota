@@ -10,9 +10,9 @@ use gateway_plugin_sdk::{
 use serde_json::Value;
 
 use crate::{
-    legacy::{v1_to_v2, v2_to_v3},
+    legacy::migrate_policy_to_v3,
     manifest::{POLICY_NAMESPACE, PROBE_NAMESPACE},
-    model::{POLICY_SCHEMA_VERSION, PROBE_SCHEMA_VERSION, PolicyRecord, ProbeRecord},
+    model::{POLICY_SCHEMA_VERSION, PROBE_SCHEMA_VERSION, ProbeRecord},
     money::AmountNano,
     upstream_probe::UNLIMITED_BILLING_SENTINEL,
 };
@@ -64,12 +64,7 @@ pub fn migrate_record(
     from_schema_version: u32,
     timezone_offset_minutes: i32,
 ) -> Result<Value, &'static str> {
-    let v2 = match from_schema_version {
-        1 => v1_to_v2(value, timezone_offset_minutes)?,
-        2 => value.clone(),
-        _ => return Err("unsupported source schema version"),
-    };
-    let record: PolicyRecord = v2_to_v3(&v2)?;
+    let record = migrate_policy_to_v3(value, from_schema_version, timezone_offset_minutes)?;
     serde_json::to_value(&record).map_err(|_| "failed to encode v3 record")
 }
 
@@ -82,17 +77,14 @@ pub fn migrate_probe_record(
             let old: ProbeRecord =
                 serde_json::from_value(value.clone()).map_err(|_| "invalid v1 probe record")?;
             let mut snapshot = old.snapshot.clone();
-            let granted_sentinel = snapshot
-                .total_granted
-                .as_deref()
-                .and_then(|s| AmountNano::parse_decimal(s).ok())
-                .is_some_and(|v| v >= UNLIMITED_BILLING_SENTINEL);
-            let remaining_sentinel = snapshot
-                .remaining_balance
-                .as_deref()
-                .and_then(|s| AmountNano::parse_decimal(s).ok())
-                .is_some_and(|v| v >= UNLIMITED_BILLING_SENTINEL);
-            if snapshot.unlimited_quota == Some(true) || granted_sentinel || remaining_sentinel {
+            let is_sentinel = |raw: Option<&str>| {
+                raw.and_then(|s| AmountNano::parse_decimal(s).ok())
+                    .is_some_and(|v| v >= UNLIMITED_BILLING_SENTINEL)
+            };
+            if snapshot.unlimited_quota == Some(true)
+                || is_sentinel(snapshot.total_granted.as_deref())
+                || is_sentinel(snapshot.remaining_balance.as_deref())
+            {
                 snapshot.unlimited_quota = Some(true);
                 snapshot.remaining_balance = None;
                 snapshot.total_granted = None;
@@ -114,6 +106,7 @@ pub fn migrate_probe_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::PolicyRecord;
     use serde_json::json;
 
     fn v2_custom() -> Value {

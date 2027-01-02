@@ -359,12 +359,12 @@ impl QuotaEngine {
             let fresh = || LedgerRecord::fresh(&policy.account_id, &policy.cycle, scan_now_ms);
             self.store()
                 .mutate::<LedgerRecord>(host, slot, &guard, fresh, |stored| {
-                    let current = if stored.cycle_key == policy.cycle.cycle_key {
-                        stored.clone()
+                    let unchanged = if stored.cycle_key == policy.cycle.cycle_key {
+                        *stored == base
                     } else {
-                        fresh()
+                        fresh() == base
                     };
-                    if current != base {
+                    if !unchanged {
                         return Err(PluginFault::new(
                             ErrorCode::Conflict,
                             "ledger changed during reconcile; retry next round",
@@ -533,46 +533,36 @@ impl QuotaEngine {
         };
 
         let guard = slot.lock().await;
-        let stored_at_ms = now_utc_ms();
-        let (previous, anchor) = slot.read(|e| {
-            let prev = e.probe().cloned();
-            let anchor = e.policy().and_then(|p| {
-                if due_rollover(p, self.config(), stored_at_ms).is_some() {
-                    None
-                } else {
-                    let usage = current_usage(&e.view());
-                    Some((
-                        p.cycle.cycle_key.clone(),
-                        usage.amount,
-                        usage.unknown_cost_requests,
-                    ))
-                }
-            });
-            (prev, anchor)
-        });
-        let anchor_ref = anchor.as_ref().map(|(k, u, unk)| ProbeAnchor {
-            cycle_key: k.as_str(),
-            usage_amount: *u,
-            unknown_cost_requests: *unk,
-        });
-        let record = ProbeRecord::from_snapshot(
-            account.account_id.clone(),
-            snapshot,
-            anchor_ref,
-            previous.as_ref(),
-        );
         let stored = self
             .store()
-            .mutate::<ProbeRecord>(
-                host,
-                slot,
-                &guard,
-                || record.clone(),
-                |r| {
-                    r.clone_from(&record);
-                    Ok(true)
-                },
-            )
+            .upsert::<ProbeRecord>(host, slot, &guard, |previous| {
+                let stored_at_ms = now_utc_ms();
+                let anchor = slot.read(|e| {
+                    e.policy().and_then(|p| {
+                        if due_rollover(p, self.config(), stored_at_ms).is_some() {
+                            None
+                        } else {
+                            let usage = current_usage(&e.view());
+                            Some((
+                                p.cycle.cycle_key.clone(),
+                                usage.amount,
+                                usage.unknown_cost_requests,
+                            ))
+                        }
+                    })
+                });
+                let anchor_ref = anchor.as_ref().map(|(k, u, unk)| ProbeAnchor {
+                    cycle_key: k.as_str(),
+                    usage_amount: *u,
+                    unknown_cost_requests: *unk,
+                });
+                ProbeRecord::from_snapshot(
+                    account.account_id.clone(),
+                    snapshot.clone(),
+                    anchor_ref,
+                    previous,
+                )
+            })
             .await?;
         drop(guard);
         emit_log(

@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 env:
-  CPR_REV: e110812fe1b6726459ce709ec11e7cb4f59c9643
+  CPR_REV: 3ba32a0be4d941e073207a4a6a8064304f83c9de
   RUST_TOOLCHAIN: '1.99.1'
   RUST_MIN_STACK: '16777216'
 

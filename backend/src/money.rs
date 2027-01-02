@@ -30,10 +30,19 @@ impl std::error::Error for ParseAmountError {}
 impl AmountNano {
     pub const ZERO: Self = Self(0);
     pub const ONE: Self = Self(NANO_PER_UNIT);
+    /// 有效上游倍率下限（0.001x）
+    pub const MIN_RATIO: Self = Self(1_000_000);
+    /// 有效上游倍率上限（1000.0x）
+    pub const MAX_RATIO: Self = Self(1_000_000_000_000);
 
     #[must_use]
     pub const fn is_zero(self) -> bool {
         self.0 == 0
+    }
+
+    #[must_use]
+    pub const fn is_valid_ratio(self) -> bool {
+        self.0 >= Self::MIN_RATIO.0 && self.0 <= Self::MAX_RATIO.0
     }
 
     #[must_use]
@@ -98,6 +107,19 @@ impl AmountNano {
         }
         let formatted = format!("{value:.9}");
         Self::parse_decimal(&formatted).ok()
+    }
+
+    /// 从 JSON 字符串或非负数字解析金额/倍率（避免整数走字符串往返分配）
+    #[must_use]
+    pub fn from_json_value(value: &serde_json::Value) -> Option<Self> {
+        match value {
+            serde_json::Value::String(s) => Self::parse_decimal(s).ok(),
+            serde_json::Value::Number(n) => n
+                .as_u64()
+                .and_then(|u| u128::from(u).checked_mul(NANO_PER_UNIT).map(Self))
+                .or_else(|| n.as_f64().and_then(Self::from_f64_non_negative)),
+            _ => None,
+        }
     }
 
     /// 按“每 1,000,000 Token 单价”折算兜底费用，向上取整到 1 nano
@@ -245,5 +267,40 @@ mod tests {
         let limit = AmountNano::parse_decimal("10").unwrap();
         assert_eq!(limit.apply_percent(95).to_decimal_string(), "9.5");
         assert_eq!(limit.apply_percent(100).to_decimal_string(), "10");
+    }
+
+    #[test]
+    fn json_value_and_ratio_bounds() {
+        use serde_json::json;
+
+        assert_eq!(
+            AmountNano::from_json_value(&json!(12))
+                .unwrap()
+                .to_decimal_string(),
+            "12"
+        );
+        assert_eq!(
+            AmountNano::from_json_value(&json!(0.25))
+                .unwrap()
+                .to_decimal_string(),
+            "0.25"
+        );
+        assert_eq!(
+            AmountNano::from_json_value(&json!("3.50"))
+                .unwrap()
+                .to_decimal_string(),
+            "3.5"
+        );
+        assert!(AmountNano::from_json_value(&json!(-1)).is_none());
+        assert!(AmountNano::from_json_value(&json!(null)).is_none());
+        assert!(AmountNano::from_f64_non_negative(f64::NAN).is_none());
+        assert!(AmountNano::from_f64_non_negative(f64::INFINITY).is_none());
+        assert!(AmountNano::from_f64_non_negative(-0.1).is_none());
+        assert!(AmountNano::parse_decimal("99999999999999999999999999999999999").is_err());
+
+        assert!(AmountNano::MIN_RATIO.is_valid_ratio());
+        assert!(AmountNano::MAX_RATIO.is_valid_ratio());
+        assert!(!AmountNano::ZERO.is_valid_ratio());
+        assert!(!AmountNano(AmountNano::MAX_RATIO.0 + 1).is_valid_ratio());
     }
 }

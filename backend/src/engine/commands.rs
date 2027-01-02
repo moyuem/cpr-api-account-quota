@@ -27,8 +27,6 @@ pub struct ProbeConfigInput {
     pub interval_minutes: Option<u32>,
     #[serde(default)]
     pub auto_adjust_limit_by_ratio: bool,
-    #[serde(default)]
-    pub use_upstream_grant_as_base: bool,
     pub group_hint: Option<String>,
 }
 
@@ -42,7 +40,6 @@ pub struct UpdatePolicyInput {
     pub first_cycle_days: Option<u32>,
     /// 可选：精确指定首个周期重置时间（UTC 毫秒，优先级高于 first_cycle_days）
     pub first_reset_at_ms: Option<i64>,
-    #[serde(alias = "maxCostUsd")]
     pub max_amount: Option<String>,
     pub max_total_tokens: Option<u64>,
     pub max_requests: Option<u64>,
@@ -68,7 +65,7 @@ fn invalid(message: impl Into<String>) -> PluginFault {
 impl UpdatePolicyInput {
     pub fn validate(self, now_ms: i64) -> Result<ValidatedPolicy, PluginFault> {
         let account_id = self.account_id.trim().to_owned();
-        if account_id.is_empty() || account_id.len() > 128 {
+        if account_id.is_empty() || account_id.chars().count() > 128 {
             return Err(invalid("accountId must be 1-128 characters"));
         }
         if let Some(days) = self.first_cycle_days
@@ -247,7 +244,7 @@ impl QuotaEngine {
         {
             let guard = slot.lock().await;
             let outcome = self
-                .enforce(host, &slot, &guard, Some(account.enabled), now_ms)
+                .enforce(host, &slot, &guard, Some(account.enabled), now_utc_ms())
                 .await?;
             if let Some(enabled) = outcome.enabled_after {
                 account.enabled = enabled;
@@ -425,11 +422,38 @@ mod tests {
                 }),
                 ..input()
             },
+            UpdatePolicyInput {
+                first_cycle_days: Some(366),
+                ..input()
+            },
+            UpdatePolicyInput {
+                probe_config: Some(ProbeConfigInput {
+                    group_hint: Some("g".repeat(65)),
+                    ..ProbeConfigInput::default()
+                }),
+                ..input()
+            },
         ] {
             assert!(bad.validate(now).is_err());
         }
         let ok = input().validate(now).unwrap();
         assert_eq!(ok.custom.unwrap().max_total_tokens, None);
+
+        let zero_amt = UpdatePolicyInput {
+            max_amount: Some("0".into()),
+            ..input()
+        }
+        .validate(now)
+        .unwrap();
+        assert!(zero_amt.custom.unwrap().max_amount.is_none());
+
+        let unlimited = UpdatePolicyInput {
+            policy_mode: PolicyMode::Unlimited,
+            ..input()
+        }
+        .validate(now)
+        .unwrap();
+        assert!(unlimited.custom.is_none());
     }
 
     #[test]
@@ -437,14 +461,15 @@ mod tests {
         let v = UpdatePolicyInput {
             probe_config: Some(ProbeConfigInput {
                 auto_adjust_limit_by_ratio: true,
-                use_upstream_grant_as_base: true,
                 ..ProbeConfigInput::default()
             }),
             ..input()
         }
         .validate(0)
         .unwrap();
-        assert!(!v.probe.unwrap().use_upstream_grant_as_base);
+        let probe = v.probe.unwrap();
+        assert!(probe.enabled);
+        assert!(!probe.use_upstream_grant_as_base);
         assert!(v.custom.unwrap().max_amount.is_none());
     }
 }

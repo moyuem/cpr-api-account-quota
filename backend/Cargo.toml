@@ -1,12 +1,12 @@
 [package]
 name = "cpr-api-account-quota"
-version = "0.1.7"
+version = "0.2.0"
 edition = "2024"
 publish = false
 rust-version = "1.99.1"
 
 [dependencies]
-gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "e110812fe1b6726459ce709ec11e7cb4f59c9643", features = ["io"] }
+gateway-plugin-sdk = { git = "https://github.com/zyycn/codex-proxy-rs.git", rev = "3ba32a0be4d941e073207a4a6a8064304f83c9de", features = ["io"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["io-std", "macros", "rt", "sync", "time"] }

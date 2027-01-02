@@ -60,7 +60,3 @@ pub fn plugin_with_config(config: PluginConfig) -> Result<ComposedPlugin, Author
         })?
         .build()
 }
-
-pub fn plugin() -> Result<ComposedPlugin, AuthorError> {
-    plugin_with_config(PluginConfig::default())
-}

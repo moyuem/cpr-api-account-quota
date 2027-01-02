@@ -27,8 +27,6 @@ const MIN_CALIB_LOCAL_DELTA: AmountNano = AmountNano(10_000_000);
 const ROLL_CALIB_LOCAL_DELTA: AmountNano = AmountNano(200_000_000);
 /// 实测倍率保留 4 位小数（100_000 nano = 0.0001）
 const RATIO_ROUND_STEP_NANO: u128 = 100_000;
-const EMPIRICAL_MIN_RATIO_NANO: u128 = 1_000_000; // 0.001
-const EMPIRICAL_MAX_RATIO_NANO: u128 = 1_000_000_000_000; // 1000.0
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,13 +135,12 @@ fn clip_text(value: Option<String>, max_chars: usize) -> Option<String> {
     value.map(|s| s.chars().take(max_chars).collect())
 }
 
-/// 金额字段须为不超过 40 字符的非负十进制数，否则丢弃
+/// 金额字段须为不超过 40 字符的非负十进制数（最多 9 位小数，匹配 plugin.json schema），否则丢弃
 fn clip_amount(value: Option<String>) -> Option<String> {
-    value.filter(|s| {
-        s.len() <= 40
-            && AmountNano::parse_decimal(s).is_ok()
-            && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-    })
+    value
+        .and_then(|s| AmountNano::parse_decimal(&s).ok())
+        .map(AmountNano::to_decimal_string)
+        .filter(|s| s.len() <= 40)
 }
 
 /// 用户配置的自定义限额；只保存用户输入，派生的生效金额上限在评估时实时计算
@@ -562,8 +559,7 @@ fn update_empirical_calibration(
     }
 
     if let Some(raw_ratio) = delta_up.divide_by_ratio(delta_local)
-        && raw_ratio.0 >= EMPIRICAL_MIN_RATIO_NANO
-        && raw_ratio.0 <= EMPIRICAL_MAX_RATIO_NANO
+        && raw_ratio.is_valid_ratio()
     {
         let rounded = round_ratio_4dp(raw_ratio);
         state.empirical_ratio = Some(rounded.to_decimal_string());
@@ -579,5 +575,37 @@ fn update_empirical_calibration(
 fn round_ratio_4dp(ratio: AmountNano) -> AmountNano {
     let rounded = ratio.0.saturating_add(RATIO_ROUND_STEP_NANO / 2) / RATIO_ROUND_STEP_NANO
         * RATIO_ROUND_STEP_NANO;
-    AmountNano(rounded.clamp(EMPIRICAL_MIN_RATIO_NANO, EMPIRICAL_MAX_RATIO_NANO))
+    AmountNano(rounded.clamp(AmountNano::MIN_RATIO.0, AmountNano::MAX_RATIO.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitized_normalizes_overlong_fraction_and_clips_text() {
+        let snap = ProbeSnapshot {
+            probed_at_ms: 1,
+            status: ProbeStatus::Ok,
+            detected_vendor: Some("v".repeat(50)),
+            remaining_balance: Some("0.1234567896".into()),
+            total_granted: Some("10.5000".into()),
+            total_used: Some("-1".into()),
+            unlimited_quota: Some(false),
+            detected_group: Some("g".repeat(80)),
+            detected_ratio: Some("0.2500000004".into()),
+            ratio_source: Some("s".repeat(200)),
+            message: Some("m".repeat(300)),
+        }
+        .sanitized();
+
+        assert_eq!(snap.detected_vendor.as_deref().unwrap().len(), 32);
+        assert_eq!(snap.remaining_balance.as_deref(), Some("0.12345679"));
+        assert_eq!(snap.total_granted.as_deref(), Some("10.5"));
+        assert!(snap.total_used.is_none());
+        assert_eq!(snap.detected_group.as_deref().unwrap().len(), 64);
+        assert_eq!(snap.detected_ratio.as_deref(), Some("0.25"));
+        assert_eq!(snap.ratio_source.as_deref().unwrap().len(), 128);
+        assert_eq!(snap.message.as_deref().unwrap().len(), 256);
+    }
 }

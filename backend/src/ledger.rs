@@ -199,6 +199,7 @@ impl LiveDelta {
         self.events.len()
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.events.is_empty() && self.overflow.requests == 0

@@ -1,6 +1,6 @@
 param(
     [string]$Target = "x86_64-unknown-linux-gnu",
-    [string]$CprRev = "e110812fe1b6726459ce709ec11e7cb4f59c9643",
+    [string]$CprRev = "3ba32a0be4d941e073207a4a6a8064304f83c9de",
     [string]$RustToolchain = "1.99.1"
 )
 
@@ -50,14 +50,19 @@ if ($IndexHtml -match 'type=["'']module["'']|rel=["'']modulepreload["'']') {
 }
 
 Write-Host "==> [3/5] Ensuring cpr-plugin CLI at rev $CprRev" -ForegroundColor Cyan
-$PluginCli = Join-Path $RootDir ".tools\bin\cpr-plugin.exe"
-if (-not (Test-Path $PluginCli)) {
-    cargo "+$RustToolchain" install --locked `
+$ToolsDir = Join-Path $RootDir ".tools"
+$PluginCli = Join-Path $ToolsDir "bin\cpr-plugin.exe"
+$PluginCliRevFile = Join-Path $ToolsDir "cpr-plugin.rev"
+$InstalledRev = if (Test-Path $PluginCliRevFile) { (Get-Content $PluginCliRevFile -Raw).Trim() } else { "" }
+if (-not (Test-Path $PluginCli) -or $InstalledRev -ne $CprRev) {
+    cargo "+$RustToolchain" install --locked --force `
         --git https://github.com/zyycn/codex-proxy-rs.git `
         --rev $CprRev `
         codex-proxy-plugin-cli `
-        --root (Join-Path $RootDir ".tools")
+        --root $ToolsDir
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
+    Set-Content -Path $PluginCliRevFile -Value $CprRev -NoNewline
 }
 
 Write-Host "==> [4/5] Cross-building release binary for $Target via cargo-zigbuild" -ForegroundColor Cyan

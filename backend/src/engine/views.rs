@@ -7,11 +7,13 @@ use serde::Serialize;
 use super::{QuotaEngine, is_api_account, now_utc_ms};
 use crate::{
     config::PluginConfig,
-    cycle::CycleMode,
     evaluate::{EffectivePolicy, evaluate},
     host_api::list_accounts,
     ledger::LiveDelta,
-    model::{LimitDimension, PolicyMode, PolicyRecord, ProbeConfig, ProbeSnapshot, ResetReason},
+    model::{
+        CustomQuotaPolicy, LimitDimension, PolicyMode, PolicyRecord, ProbeConfig, ProbeSnapshot,
+        ResetReason,
+    },
     money::AmountNano,
     store::{Entry, Slot},
 };
@@ -47,18 +49,6 @@ pub enum AccountQuotaStatus {
     Exceeded,
 }
 
-/// 用户配置的自定义限额（`baseAmount` 与 `maxAmount` 均为用户输入，保留旧字段以兼容前端）
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CustomPolicyView {
-    pub cycle: CycleMode,
-    pub max_amount: Option<AmountNano>,
-    pub base_amount: Option<AmountNano>,
-    pub max_total_tokens: Option<u64>,
-    pub max_requests: Option<u64>,
-    pub stop_percent: Option<u8>,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeSnapshotView {
@@ -86,7 +76,7 @@ pub struct AccountQuotaView {
     /// 是否已为该账号保存过策略（未配置的账号不追踪用量）
     pub configured: bool,
     pub policy_mode: PolicyMode,
-    pub custom_policy: Option<CustomPolicyView>,
+    pub custom_policy: Option<CustomQuotaPolicy>,
     pub effective_policy: EffectivePolicy,
     pub cycle_key: String,
     pub cycle_started_at_ms: i64,
@@ -158,7 +148,7 @@ pub fn build_view(
         cycle.last_reset_at_ms = schedule.start_ms;
         cycle.last_reset_reason = ResetReason::ScheduledCycle;
         cycle.reset_count = cycle.reset_count.saturating_add(1);
-        cycle.cycle_key.clone_from(&schedule.cycle_key);
+        cycle.cycle_key = format!("{}#{}", schedule.cycle_key, cycle.reset_count);
         reconciled_until_ms = schedule.start_ms;
         override_active = false;
     }
@@ -193,15 +183,8 @@ pub fn build_view(
         credential_state: account.credential_state.clone(),
         configured,
         policy_mode: policy.policy_mode,
-        custom_policy: policy.custom_policy.as_ref().map(|cp| CustomPolicyView {
-            cycle: cp.cycle,
-            max_amount: cp.max_amount,
-            base_amount: cp.max_amount,
-            max_total_tokens: cp.max_total_tokens,
-            max_requests: cp.max_requests,
-            stop_percent: cp.stop_percent,
-        }),
-        effective_policy: eval.policy.clone(),
+        custom_policy: policy.custom_policy.clone(),
+        effective_policy: eval.policy,
         cycle_key: cycle.cycle_key,
         cycle_started_at_ms: cycle.started_at_ms,
         next_reset_at_ms: cycle.next_reset_at_ms,

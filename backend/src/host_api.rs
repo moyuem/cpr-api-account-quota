@@ -4,18 +4,17 @@ use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
         host::{
-            self, AccountHttpRequest, AuthCredential, AuthGetRequest, AuthListRequest,
-            AuthListResult, AuthRuntimeAccount, HttpRequest as ManagedHttpRequest, LogLevel,
-            LogRequest, StateDeleteRequest, StateDeleteResult, StateGetRequest, StateGetResult,
-            StatePutRequest, StatePutResult, StateRecord,
+            AccountHttpRequest, AuthCredential, AuthGetRequest, AuthListRequest,
+            AuthRuntimeAccount, HttpRequest as ManagedHttpRequest, LogLevel, LogRequest,
+            StateGetRequest, StatePutRequest, StateRecord,
         },
         middleware::{MiddlewareHeader, http as wire_http},
         services::usage::{
-            GetRecord, GetUsageRecord, ScanUsageRecords, UsageReadFilter, UsageReadItem,
-            UsageRecord, UsageRecordFact, UsageRecordFilter,
+            GetUsageRecord, ScanUsageRecords, UsageReadFilter, UsageReadItem, UsageRecord,
+            UsageRecordFact, UsageRecordFilter,
         },
     },
-    client::{HostClient, HttpBody, HttpFrame, HttpRequest, SessionError},
+    client::{HostClient, HttpBody, HttpFrame, HttpRequest},
 };
 use serde_json::{Value, json};
 
@@ -29,18 +28,14 @@ pub async fn state_get(
     namespace: &str,
     key: &str,
 ) -> Result<Option<StateRecord>, PluginFault> {
-    let params = serde_json::to_value(StateGetRequest {
-        namespace: namespace.to_owned(),
-        key: key.to_owned(),
-    })
-    .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "failed to encode state.get"))?;
-    let reply = host
-        .call(host::STATE_GET, params, Vec::new())
-        .await
-        .map_err(SessionError::into_plugin_fault)?;
-    let parsed: StateGetResult = serde_json::from_value(reply.result)
-        .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "invalid state.get result"))?;
-    Ok(parsed.record)
+    let result = host
+        .state()
+        .get(StateGetRequest {
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
+        })
+        .await?;
+    Ok(result.record)
 }
 
 pub async fn state_put(
@@ -50,44 +45,19 @@ pub async fn state_put(
     value: Value,
     expected_version: Option<u64>,
 ) -> Result<u64, PluginFault> {
-    let params = serde_json::to_value(StatePutRequest {
-        namespace: namespace.to_owned(),
-        key: key.to_owned(),
-        value,
-        expected_version,
-    })
-    .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "failed to encode state.put"))?;
-    let reply = host
-        .call(host::STATE_PUT, params, Vec::new())
-        .await
-        .map_err(SessionError::into_plugin_fault)?;
-    let parsed: StatePutResult = serde_json::from_value(reply.result)
-        .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "invalid state.put result"))?;
-    Ok(parsed.version)
+    let result = host
+        .state()
+        .put(StatePutRequest {
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
+            value,
+            expected_version,
+        })
+        .await?;
+    Ok(result.version)
 }
 
-pub async fn state_delete(
-    host: &HostClient,
-    namespace: &str,
-    key: &str,
-    expected_version: u64,
-) -> Result<bool, PluginFault> {
-    let params = serde_json::to_value(StateDeleteRequest {
-        namespace: namespace.to_owned(),
-        key: key.to_owned(),
-        expected_version,
-    })
-    .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "failed to encode state.delete"))?;
-    let reply = host
-        .call(host::STATE_DELETE, params, Vec::new())
-        .await
-        .map_err(SessionError::into_plugin_fault)?;
-    let parsed: StateDeleteResult = serde_json::from_value(reply.result)
-        .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "invalid state.delete result"))?;
-    Ok(parsed.deleted)
-}
-
-/// 分页读取全部账号运行投影（不含原始凭据；跨 openai / xai / antigravity）
+/// 分页读取全部账号运行投影（不含原始凭据；跨全部平台）
 pub async fn list_accounts(
     host: &HostClient,
     provider_filter: Option<&str>,
@@ -95,18 +65,14 @@ pub async fn list_accounts(
     let mut accounts = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
-        let payload = serde_json::to_vec(&AuthListRequest {
-            provider_id: provider_filter.map(str::to_owned),
-            cursor: cursor.clone(),
-            limit: 200,
-        })
-        .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "failed to encode auth.list"))?;
-        let reply = host
-            .call(host::AUTH_LIST, json!({}), payload)
-            .await
-            .map_err(SessionError::into_plugin_fault)?;
-        let page: AuthListResult = serde_json::from_slice(&reply.payload)
-            .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "invalid auth.list payload"))?;
+        let page = host
+            .accounts()
+            .list(AuthListRequest {
+                provider_id: provider_filter.map(str::to_owned),
+                cursor: cursor.clone(),
+                limit: 200,
+            })
+            .await?;
         accounts.extend(page.accounts);
         match page.next_cursor {
             Some(next) if Some(&next) != cursor.as_ref() => cursor = Some(next),
@@ -120,20 +86,16 @@ pub async fn get_runtime_account(
     host: &HostClient,
     account_id: &str,
 ) -> Result<Option<AuthRuntimeAccount>, PluginFault> {
-    let payload = serde_json::to_vec(&AuthGetRequest {
-        account_id: account_id.to_owned(),
-    })
-    .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "failed to encode auth.get_runtime"))?;
-    match host.call(host::AUTH_GET_RUNTIME, json!({}), payload).await {
-        Ok(reply) => {
-            let account: AuthRuntimeAccount =
-                serde_json::from_slice(&reply.payload).map_err(|_| {
-                    PluginFault::new(ErrorCode::InvalidInput, "invalid auth.get_runtime payload")
-                })?;
-            Ok(Some(account))
-        }
-        Err(SessionError::Remote(fault)) if fault.code == ErrorCode::Rejected => Ok(None),
-        Err(err) => Err(err.into_plugin_fault()),
+    match host
+        .accounts()
+        .get_runtime(AuthGetRequest {
+            account_id: account_id.to_owned(),
+        })
+        .await
+    {
+        Ok(account) => Ok(Some(account)),
+        Err(fault) if fault.code == ErrorCode::Rejected => Ok(None),
+        Err(fault) => Err(fault),
     }
 }
 
@@ -142,19 +104,16 @@ pub async fn get_account_credential(
     host: &HostClient,
     account_id: &str,
 ) -> Result<Option<AuthCredential>, PluginFault> {
-    let payload = serde_json::to_vec(&AuthGetRequest {
-        account_id: account_id.to_owned(),
-    })
-    .map_err(|_| PluginFault::new(ErrorCode::InvalidInput, "failed to encode auth.get"))?;
-    match host.call(host::AUTH_GET, json!({}), payload).await {
-        Ok(reply) => {
-            let cred: AuthCredential = serde_json::from_slice(&reply.payload).map_err(|_| {
-                PluginFault::new(ErrorCode::InvalidInput, "invalid auth.get payload")
-            })?;
-            Ok(Some(cred))
-        }
-        Err(SessionError::Remote(fault)) if fault.code == ErrorCode::Rejected => Ok(None),
-        Err(err) => Err(err.into_plugin_fault()),
+    match host
+        .credentials()
+        .get(AuthGetRequest {
+            account_id: account_id.to_owned(),
+        })
+        .await
+    {
+        Ok(cred) => Ok(Some(cred)),
+        Err(fault) if fault.code == ErrorCode::Rejected => Ok(None),
+        Err(fault) => Err(fault),
     }
 }
 
@@ -167,7 +126,8 @@ pub async fn account_http_get(
     headers: Vec<(String, Vec<u8>)>,
 ) -> Result<(u16, Vec<u8>), PluginFault> {
     let response = host
-        .account_http(
+        .http()
+        .account(
             AccountHttpRequest {
                 account_id: account_id.to_owned(),
                 credential_revision,
@@ -203,7 +163,8 @@ pub async fn set_account_enabled(
     })?;
 
     let mut response = host
-        .dispatch_http(HttpRequest {
+        .admin()
+        .dispatch(HttpRequest {
             settings: Value::Null,
             method: "POST".to_owned(),
             uri: "/api/admin/accounts/batch-update".to_owned(),
@@ -217,13 +178,9 @@ pub async fn set_account_enabled(
         })
         .await?;
 
-    let mut collected = Vec::new();
     while let Some(frame) = response.body.read().await? {
-        if let HttpFrame::Data(chunk) = frame
-            && collected.len() < 4096
-        {
-            let take = chunk.len().min(4096 - collected.len());
-            collected.extend_from_slice(&chunk[..take]);
+        if matches!(frame, HttpFrame::Data(_)) {
+            // 排空响应体，避免宿主侧连接残留
         }
     }
     let _ = response.body.close().await;
@@ -254,12 +211,15 @@ pub async fn scan_usage(
         return Ok(());
     }
     let mut reader = host
-        .scan_usage_records(ScanUsageRecords {
+        .usage()
+        .scan_records(ScanUsageRecords {
             filter: UsageReadFilter {
                 records: UsageRecordFilter {
                     start_ms,
                     end_ms,
+                    scope: None,
                     provider: None,
+                    provider_operation: None,
                     model: None,
                     account_ref: account_ref.map(str::to_owned),
                     client_key_ref: None,
@@ -298,8 +258,10 @@ pub async fn get_usage_record(
     request_id: &str,
 ) -> Result<Option<UsageRecord>, PluginFault> {
     match host
-        .service::<GetRecord>(GetUsageRecord {
+        .usage()
+        .get_record(GetUsageRecord {
             id: request_id.to_owned(),
+            scope: None,
         })
         .await
     {
@@ -319,12 +281,12 @@ pub async fn emit_log(
     level: LogLevel,
     fields: BTreeMap<String, Value>,
 ) {
-    let Ok(params) = serde_json::to_value(LogRequest {
-        event: event.to_owned(),
-        level,
-        fields,
-    }) else {
-        return;
-    };
-    let _ = host.call(host::LOG, params, Vec::new()).await;
+    let _ = host
+        .logs()
+        .record(LogRequest {
+            event: event.to_owned(),
+            level,
+            fields,
+        })
+        .await;
 }

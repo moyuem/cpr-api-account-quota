@@ -179,10 +179,9 @@ pub fn current_usage(view: &AccountView<'_>) -> UsageTotals {
 pub fn evaluate(view: &AccountView<'_>, config: &PluginConfig, now_ms: i64) -> Evaluation {
     let pending_rollover = view.policy.and_then(|p| due_rollover(p, config, now_ms));
     let policy = effective_policy(view.policy, view.probe, config, pending_rollover.is_some());
-    let usage = if pending_rollover.is_some() {
-        UsageTotals::default()
-    } else {
-        current_usage(view)
+    let usage = match &pending_rollover {
+        Some(schedule) => view.live.totals(schedule.start_ms),
+        None => current_usage(view),
     };
     let (exceeded, warning, reasons) = check_limits(&policy, &usage);
     Evaluation {
@@ -529,5 +528,21 @@ mod tests {
         let after = evaluate(&view, &cfg, 6_000);
         assert!(!after.exceeded);
         assert!(after.pending_rollover.is_some());
+        assert_eq!(after.usage.requests, 0);
+
+        // 若翻转落库失败，新周期起点之后的实时事件仍须被计入评估，不可静默清零
+        let mut new_cycle_ev = event("r2", "0");
+        new_cycle_ev.completed_at_ms = 5_500;
+        live.accept(new_cycle_ev, &ledger, 1_000);
+        let view_with_new = AccountView {
+            policy: Some(&policy),
+            ledger: Some(&ledger),
+            probe: None,
+            live: &live,
+        };
+        let after_new = evaluate(&view_with_new, &cfg, 6_000);
+        assert!(after_new.pending_rollover.is_some());
+        assert_eq!(after_new.usage.requests, 1);
+        assert!(after_new.exceeded);
     }
 }

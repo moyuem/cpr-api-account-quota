@@ -4,11 +4,12 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-CPR_REV="${CPR_REV:-e110812fe1b6726459ce709ec11e7cb4f59c9643}"
+CPR_REV="${CPR_REV:-3ba32a0be4d941e073207a4a6a8064304f83c9de}"
 RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.1}"
 TARGET="${TARGET:-x86_64-unknown-linux-gnu}"
 BIN_NAME="cpr-api-account-quota"
 PLUGIN_CLI="${PLUGIN_CLI:-$ROOT_DIR/.tools/bin/cpr-plugin}"
+PLUGIN_CLI_REV_FILE="$ROOT_DIR/.tools/cpr-plugin.rev"
 # 锁文件必须随源码提交，构建一律使用 --locked / --frozen-lockfile，保证可复现
 for lock in backend/Cargo.lock frontend/pnpm-lock.yaml; do
   if [[ ! -f "$lock" ]]; then
@@ -45,12 +46,18 @@ for asset in frontend/dist/index.html frontend/dist/assets/app.js frontend/dist/
 done
 
 echo "==> [4/6] Ensuring cpr-plugin CLI at rev $CPR_REV"
-if [[ ! -x "$PLUGIN_CLI" ]]; then
-  cargo "+$RUST_TOOLCHAIN" install --locked \
+INSTALLED_REV=""
+if [[ -f "$PLUGIN_CLI_REV_FILE" ]]; then
+  INSTALLED_REV="$(tr -d '[:space:]' < "$PLUGIN_CLI_REV_FILE")"
+fi
+if [[ ! -x "$PLUGIN_CLI" || "$INSTALLED_REV" != "$CPR_REV" ]]; then
+  cargo "+$RUST_TOOLCHAIN" install --locked --force \
     --git https://github.com/zyycn/codex-proxy-rs.git \
     --rev "$CPR_REV" \
     codex-proxy-plugin-cli \
     --root "$ROOT_DIR/.tools"
+  mkdir -p "$ROOT_DIR/.tools"
+  printf '%s\n' "$CPR_REV" > "$PLUGIN_CLI_REV_FILE"
 fi
 
 echo "==> [5/6] Building release binary for $TARGET"

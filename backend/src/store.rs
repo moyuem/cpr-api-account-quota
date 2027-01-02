@@ -91,12 +91,16 @@ impl Entry {
 pub trait StateKind: Serialize + DeserializeOwned + Clone + Send {
     const NAMESPACE: &'static str;
     fn field(entry: &mut Entry) -> &mut Option<Stored<Self>>;
+    fn field_ref(entry: &Entry) -> Option<&Stored<Self>>;
 }
 
 impl StateKind for PolicyRecord {
     const NAMESPACE: &'static str = POLICY_NAMESPACE;
     fn field(entry: &mut Entry) -> &mut Option<Stored<Self>> {
         &mut entry.policy
+    }
+    fn field_ref(entry: &Entry) -> Option<&Stored<Self>> {
+        entry.policy.as_ref()
     }
 }
 
@@ -105,12 +109,18 @@ impl StateKind for LedgerRecord {
     fn field(entry: &mut Entry) -> &mut Option<Stored<Self>> {
         &mut entry.ledger
     }
+    fn field_ref(entry: &Entry) -> Option<&Stored<Self>> {
+        entry.ledger.as_ref()
+    }
 }
 
 impl StateKind for ProbeRecord {
     const NAMESPACE: &'static str = PROBE_NAMESPACE;
     fn field(entry: &mut Entry) -> &mut Option<Stored<Self>> {
         &mut entry.probe
+    }
+    fn field_ref(entry: &Entry) -> Option<&Stored<Self>> {
+        entry.probe.as_ref()
     }
 }
 
@@ -252,17 +262,45 @@ impl Store {
         &self,
         host: &HostClient,
         slot: &Slot,
-        _guard: &WriteGuard<'_>,
+        guard: &WriteGuard<'_>,
         init: impl Fn() -> T,
         mut mutate: impl FnMut(&mut T) -> Result<bool, PluginFault>,
     ) -> Result<T, PluginFault> {
+        self.cas_write::<T>(host, slot, guard, |current| {
+            let mut value = current.cloned().unwrap_or_else(&init);
+            let changed = mutate(&mut value)?;
+            Ok((value, changed))
+        })
+        .await
+    }
+
+    /// 基于当前最新记录（或 `None`）重建并写入；CAS 冲突回源刷新后会用最新记录重新计算。
+    pub async fn upsert<T: StateKind>(
+        &self,
+        host: &HostClient,
+        slot: &Slot,
+        guard: &WriteGuard<'_>,
+        mut build: impl FnMut(Option<&T>) -> T,
+    ) -> Result<T, PluginFault> {
+        self.cas_write::<T>(host, slot, guard, |current| Ok((build(current), true)))
+            .await
+    }
+
+    async fn cas_write<T: StateKind>(
+        &self,
+        host: &HostClient,
+        slot: &Slot,
+        _guard: &WriteGuard<'_>,
+        mut next: impl FnMut(Option<&T>) -> Result<(T, bool), PluginFault>,
+    ) -> Result<T, PluginFault> {
         for _ in 0..MAX_CAS_ATTEMPTS {
-            let current = slot.update(|entry| T::field(entry).clone());
-            let (mut value, expected) = match current {
-                Some(stored) => (stored.value, Some(stored.version)),
-                None => (init(), None),
+            let current = slot.read(|entry| T::field_ref(entry).cloned());
+            let (existing, expected) = match current {
+                Some(stored) => (Some(stored.value), Some(stored.version)),
+                None => (None, None),
             };
-            if !mutate(&mut value)? {
+            let (value, changed) = next(existing.as_ref())?;
+            if !changed {
                 return Ok(value);
             }
             let encoded = serde_json::to_value(&value).map_err(|_| {

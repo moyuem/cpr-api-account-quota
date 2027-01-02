@@ -16,6 +16,9 @@ import {
 } from './api/modules/quotas'
 import AccountQuotaRow from './components/AccountQuotaRow.vue'
 import SummaryCards from './components/SummaryCards.vue'
+import { providerDisplayName } from './utils/format'
+
+const DEFAULT_PROVIDERS = ['openai', 'xai', 'antigravity']
 
 const loading = ref(true)
 const syncing = ref(false)
@@ -26,7 +29,7 @@ const noticeMessage = ref('')
 const overview = ref<OverviewResponse | null>(null)
 
 const search = ref('')
-const providerFilter = ref<'all' | 'openai' | 'xai' | 'antigravity'>('all')
+const providerFilter = ref<string>('all')
 const statusFilter = ref<'all' | AccountQuotaStatus>('all')
 
 function syncThemeFromHost() {
@@ -69,89 +72,88 @@ function replaceAccount(updated: AccountQuotaView) {
   }
 }
 
-async function handleSavePolicy(payload: UpdatePolicyPayload) {
-  busyAccountId.value = payload.accountId
+async function runAccountAction(
+  busyRef: typeof busyAccountId,
+  accountId: string,
+  action: () => Promise<AccountQuotaView>,
+  onNotice: (updated: AccountQuotaView) => string,
+  fallbackError: string,
+): Promise<boolean> {
+  busyRef.value = accountId
   errorMessage.value = ''
   noticeMessage.value = ''
   try {
-    const updated = await updateAccountPolicy(payload)
+    const updated = await action()
     replaceAccount(updated)
-    noticeMessage.value = `已保存账号 ${updated.name || updated.accountId} 的额度策略`
+    noticeMessage.value = onNotice(updated)
     await loadOverview()
+    return true
   }
   catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : '保存额度策略失败'
+    errorMessage.value = err instanceof Error ? err.message : fallbackError
+    return false
   }
   finally {
-    busyAccountId.value = null
+    busyRef.value = null
   }
 }
 
-async function handleResetQuota(accountId: string, reenable: boolean) {
-  busyAccountId.value = accountId
-  errorMessage.value = ''
-  noticeMessage.value = ''
-  try {
-    const updated = await resetAccountQuota(accountId, reenable)
-    replaceAccount(updated)
-    noticeMessage.value = `已重置账号 ${updated.name || updated.accountId} 的本周期额度${reenable ? '并恢复启用' : ''}`
-    await loadOverview()
-  }
-  catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : '重置额度失败'
-  }
-  finally {
-    busyAccountId.value = null
-  }
+function handleSavePolicy(payload: UpdatePolicyPayload): Promise<boolean> {
+  return runAccountAction(
+    busyAccountId,
+    payload.accountId,
+    () => updateAccountPolicy(payload),
+    updated => `已保存账号 ${updated.name || updated.accountId} 的额度策略`,
+    '保存额度策略失败',
+  )
 }
 
-async function handleToggleEnabled(accountId: string, enabled: boolean) {
-  busyAccountId.value = accountId
-  errorMessage.value = ''
-  noticeMessage.value = ''
-  try {
-    const updated = await toggleAccountEnabled(accountId, enabled)
-    replaceAccount(updated)
-    noticeMessage.value = `账号 ${updated.name || updated.accountId} 已${enabled ? '启用' : '停用'}`
-    await loadOverview()
-  }
-  catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : '切换账号状态失败'
-  }
-  finally {
-    busyAccountId.value = null
-  }
+function handleResetQuota(accountId: string, reenable: boolean): Promise<boolean> {
+  return runAccountAction(
+    busyAccountId,
+    accountId,
+    () => resetAccountQuota(accountId, reenable),
+    updated => `已重置账号 ${updated.name || updated.accountId} 的本周期额度${reenable ? '并恢复启用' : ''}`,
+    '重置额度失败',
+  )
 }
 
-async function handleProbeUpstream(accountId: string) {
-  probingAccountId.value = accountId
-  errorMessage.value = ''
-  noticeMessage.value = ''
-  try {
-    const updated = await probeAccountUpstream(accountId)
-    replaceAccount(updated)
-    const snap = updated.probeSnapshot
-    if (snap?.status === 'ok' || snap?.status === 'partial') {
-      const parts: string[] = []
-      if (snap.remainingBalance)
-        parts.push(`剩余 ${snap.remainingBalance}`)
-      if (snap.detectedRatio)
-        parts.push(`倍率 ${snap.detectedRatio}x`)
-      if (snap.adjustedLimitAmount)
-        parts.push(`已自动调整金额上限至 ${snap.adjustedLimitAmount}`)
-      noticeMessage.value = `账号 ${updated.name || updated.accountId} 上游探测完成${parts.length > 0 ? `：${parts.join('，')}` : ''}`
-    }
-    else {
-      noticeMessage.value = `账号 ${updated.name || updated.accountId} 上游探测返回：${snap?.message ?? snap?.status ?? '未知状态'}`
-    }
-    await loadOverview()
-  }
-  catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : '上游余额/倍率探测失败'
-  }
-  finally {
-    probingAccountId.value = null
-  }
+function handleToggleEnabled(accountId: string, enabled: boolean): Promise<boolean> {
+  return runAccountAction(
+    busyAccountId,
+    accountId,
+    () => toggleAccountEnabled(accountId, enabled),
+    updated => `账号 ${updated.name || updated.accountId} 已${enabled ? '启用' : '停用'}`,
+    '切换账号状态失败',
+  )
+}
+
+function handleProbeUpstream(accountId: string): Promise<boolean> {
+  return runAccountAction(
+    probingAccountId,
+    accountId,
+    () => probeAccountUpstream(accountId),
+    (updated) => {
+      const snap = updated.probeSnapshot
+      const label = updated.name || updated.accountId
+      if (snap?.status === 'ok' || snap?.status === 'partial') {
+        const parts: string[] = []
+        if (snap.unlimitedQuota)
+          parts.push('无限额度')
+        else if (snap.remainingBalance)
+          parts.push(`剩余 ${snap.remainingBalance}`)
+        if (snap.empiricalRatio)
+          parts.push(`实测倍率 ${snap.empiricalRatio}x`)
+        else if (snap.effectiveRatio ?? snap.detectedRatio)
+          parts.push(`倍率 ${snap.effectiveRatio ?? snap.detectedRatio}x`)
+        if (snap.adjustedLimitAmount)
+          parts.push(`已自动调整金额上限至 ${snap.adjustedLimitAmount}`)
+        return `账号 ${label} 上游探测完成${parts.length > 0 ? `：${parts.join('，')}` : ''}`
+      }
+      return `账号 ${label} 上游探测返回：${snap?.message ?? snap?.status ?? '未知状态'}`
+    },
+    '上游余额/倍率探测失败',
+  )
 }
 
 async function handleSyncAll() {
@@ -170,6 +172,15 @@ async function handleSyncAll() {
     syncing.value = false
   }
 }
+
+const providerOptions = computed(() => {
+  const seen = new Set<string>(DEFAULT_PROVIDERS)
+  for (const item of overview.value?.accounts ?? []) {
+    if (item.providerId)
+      seen.add(item.providerId)
+  }
+  return Array.from(seen)
+})
 
 const filteredAccounts = computed(() => {
   const list = overview.value?.accounts ?? []
@@ -241,9 +252,9 @@ onUnmounted(() => {
       />
       <select v-model="providerFilter" class="aq-select filter-select" aria-label="按平台筛选">
         <option value="all">全部平台</option>
-        <option value="openai">OpenAI</option>
-        <option value="xai">xAI</option>
-        <option value="antigravity">Antigravity</option>
+        <option v-for="provider in providerOptions" :key="provider" :value="provider">
+          {{ providerDisplayName(provider) }}
+        </option>
       </select>
       <select v-model="statusFilter" class="aq-select filter-select" aria-label="按状态筛选">
         <option value="all">全部状态</option>
@@ -277,8 +288,8 @@ onUnmounted(() => {
         :auto-reset-on-native-reenable="overview?.config.autoResetOnNativeReenable ?? false"
         :default-probe-interval-minutes="overview?.config.upstreamProbeIntervalMinutes ?? 15"
         :timezone-offset-minutes="overview?.config.timezoneOffsetMinutes ?? 480"
-        @save-policy="handleSavePolicy"
-        @reset-quota="handleResetQuota"
+        :on-save-policy="handleSavePolicy"
+        :on-reset-quota="handleResetQuota"
         @toggle-enabled="handleToggleEnabled"
         @probe-upstream="handleProbeUpstream"
       />

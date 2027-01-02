@@ -6,8 +6,9 @@ use gateway_plugin_sdk::{
         CommandDescriptor, CommandInvocation, CommandParameter, CommandParameterType,
         CommandRegistration, CommandResult, CommandValue,
     },
-    client::{TypedCall, TypedReply},
+    client::{HostClient, TypedCall, TypedReply},
 };
+use serde::Serialize;
 
 use crate::{
     cycle::CycleMode,
@@ -15,30 +16,50 @@ use crate::{
     model::{PolicyMode, ResetReason, UpstreamVendor},
 };
 
+fn param(name: &str, description: &str, value_type: CommandParameterType) -> CommandParameter {
+    CommandParameter {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        value_type,
+        required: false,
+        sensitive: false,
+        default: None,
+    }
+}
+
+fn required_param(
+    name: &str,
+    description: &str,
+    value_type: CommandParameterType,
+) -> CommandParameter {
+    CommandParameter {
+        required: true,
+        ..param(name, description, value_type)
+    }
+}
+
+fn bool_param(name: &str, description: &str, default: bool) -> CommandParameter {
+    CommandParameter {
+        default: Some(CommandValue::Bool(default)),
+        ..param(name, description, CommandParameterType::Bool)
+    }
+}
+
 #[must_use]
 pub fn registration() -> CommandRegistration {
+    use CommandParameterType as T;
     CommandRegistration {
         commands: vec![
             CommandDescriptor {
                 name: "list".to_owned(),
                 description: "列出所有 API Key 账号的当前额度策略、已用与上游探测状态".to_owned(),
                 parameters: vec![
-                    CommandParameter {
-                        name: "provider".to_owned(),
-                        description: "按 Provider 筛选（openai / xai / antigravity）".to_owned(),
-                        value_type: CommandParameterType::String,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "exceeded-only".to_owned(),
-                        description: "仅显示已触顶的账号".to_owned(),
-                        value_type: CommandParameterType::Bool,
-                        required: false,
-                        sensitive: false,
-                        default: Some(CommandValue::Bool(false)),
-                    },
+                    param(
+                        "provider",
+                        "按 Provider 筛选（如 openai / xai / antigravity）",
+                        T::String,
+                    ),
+                    bool_param("exceeded-only", "仅显示已触顶的账号", false),
                 ],
             },
             CommandDescriptor {
@@ -46,173 +67,83 @@ pub fn registration() -> CommandRegistration {
                 description: "为指定 API Key 账号配置额度策略（自定义限额 / 不限额）与上游探测"
                     .to_owned(),
                 parameters: vec![
-                    CommandParameter {
-                        name: "account-id".to_owned(),
-                        description: "目标 API 账号 ID".to_owned(),
-                        value_type: CommandParameterType::String,
-                        required: true,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "mode".to_owned(),
-                        description: "策略模式：custom（自定义限额）| unlimited（不限额）"
-                            .to_owned(),
-                        value_type: CommandParameterType::String,
-                        required: true,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "cycle".to_owned(),
-                        description: "重置周期：manual | daily | weekly（7天）| monthly（自然月）"
-                            .to_owned(),
-                        value_type: CommandParameterType::String,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "first-cycle-days".to_owned(),
-                        description: "首个周期自定义剩余天数（1-365，例如填 4 表示 4 天后首次重置）"
-                            .to_owned(),
-                        value_type: CommandParameterType::Int,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "max-amount".to_owned(),
-                        description: "金额上限（十进制数字，0 或留空表示不限）".to_owned(),
-                        value_type: CommandParameterType::String,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "max-total-tokens".to_owned(),
-                        description: "总 Token 上限（0 表示不限）".to_owned(),
-                        value_type: CommandParameterType::Int64,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "max-requests".to_owned(),
-                        description: "请求次数上限（0 表示不限）".to_owned(),
-                        value_type: CommandParameterType::Int64,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "stop-percent".to_owned(),
-                        description: "停止调度比例（50-100，省略沿用全局配置）".to_owned(),
-                        value_type: CommandParameterType::Int,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "probe-enabled".to_owned(),
-                        description: "是否开启定时上游余额/倍率探测".to_owned(),
-                        value_type: CommandParameterType::Bool,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "probe-vendor".to_owned(),
-                        description: "上游类型：auto | newapi | sub2api | cpr | openai".to_owned(),
-                        value_type: CommandParameterType::String,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "probe-interval".to_owned(),
-                        description: "上游探测间隔（分钟，5-1440，留空默认 15）".to_owned(),
-                        value_type: CommandParameterType::Int,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "auto-adjust-ratio".to_owned(),
-                        description: "按上游余额 ÷ 倍率自动计算金额上限（无需手填 --max-amount，未获取到倍率默认 1x）"
-                            .to_owned(),
-                        value_type: CommandParameterType::Bool,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "use-upstream-grant".to_owned(),
-                        description: "兼容保留参数（已忽略：开启 --auto-adjust-ratio 时自动使用上游剩余余额锚定计算）"
-                            .to_owned(),
-                        value_type: CommandParameterType::Bool,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "group-hint".to_owned(),
-                        description: "可选：上游分组名称提示（用于 New API 匹配 group_ratio）"
-                            .to_owned(),
-                        value_type: CommandParameterType::String,
-                        required: false,
-                        sensitive: false,
-                        default: None,
-                    },
+                    required_param("account-id", "目标 API 账号 ID", T::String),
+                    required_param(
+                        "mode",
+                        "策略模式：custom（自定义限额）| unlimited（不限额）",
+                        T::String,
+                    ),
+                    param(
+                        "cycle",
+                        "重置周期：manual | daily | weekly（7天）| monthly（自然月）",
+                        T::String,
+                    ),
+                    param(
+                        "first-cycle-days",
+                        "首个周期自定义剩余天数（1-365，例如填 4 表示 4 天后首次重置）",
+                        T::Int,
+                    ),
+                    param(
+                        "max-amount",
+                        "金额上限（十进制数字，0 或留空表示不限）",
+                        T::String,
+                    ),
+                    param("max-total-tokens", "总 Token 上限（0 表示不限）", T::Int64),
+                    param("max-requests", "请求次数上限（0 表示不限）", T::Int64),
+                    param(
+                        "stop-percent",
+                        "停止调度比例（50-100，省略沿用全局配置）",
+                        T::Int,
+                    ),
+                    param("probe-enabled", "是否开启定时上游余额/倍率探测", T::Bool),
+                    param(
+                        "probe-vendor",
+                        "上游类型：auto | newapi | sub2api | cpr | openai",
+                        T::String,
+                    ),
+                    param(
+                        "probe-interval",
+                        "上游探测间隔（分钟，5-1440，留空默认 15）",
+                        T::Int,
+                    ),
+                    param(
+                        "auto-adjust-ratio",
+                        "按上游余额 ÷ 倍率自动计算金额上限（无需手填 --max-amount，未获取到倍率默认 1x）",
+                        T::Bool,
+                    ),
+                    param(
+                        "group-hint",
+                        "可选：上游分组名称提示（用于 New API 匹配 group_ratio）",
+                        T::String,
+                    ),
                 ],
             },
             CommandDescriptor {
                 name: "reset".to_owned(),
                 description: "手动重置指定 API Key 账号的本周期已用额度".to_owned(),
                 parameters: vec![
-                    CommandParameter {
-                        name: "account-id".to_owned(),
-                        description: "目标 API 账号 ID".to_owned(),
-                        value_type: CommandParameterType::String,
-                        required: true,
-                        sensitive: false,
-                        default: None,
-                    },
-                    CommandParameter {
-                        name: "reenable".to_owned(),
-                        description: "重置后若账号处于停用状态是否同步重新启用（默认 true）"
-                            .to_owned(),
-                        value_type: CommandParameterType::Bool,
-                        required: false,
-                        sensitive: false,
-                        default: Some(CommandValue::Bool(true)),
-                    },
+                    required_param("account-id", "目标 API 账号 ID", T::String),
+                    bool_param(
+                        "reenable",
+                        "重置后若账号处于停用状态是否同步重新启用（默认 true）",
+                        true,
+                    ),
                 ],
             },
             CommandDescriptor {
                 name: "sync".to_owned(),
                 description: "立即从宿主权威用量账本对账并同步 API 账号额度状态".to_owned(),
-                parameters: vec![CommandParameter {
-                    name: "account-id".to_owned(),
-                    description: "可选：仅同步单个 API 账号 ID".to_owned(),
-                    value_type: CommandParameterType::String,
-                    required: false,
-                    sensitive: false,
-                    default: None,
-                }],
+                parameters: vec![param(
+                    "account-id",
+                    "可选：仅同步单个 API 账号 ID",
+                    T::String,
+                )],
             },
             CommandDescriptor {
                 name: "probe".to_owned(),
                 description: "立即查询指定 API Key 账号的上游余额与倍率（支持自动按倍率调限）"
                     .to_owned(),
-                parameters: vec![CommandParameter {
-                    name: "account-id".to_owned(),
-                    description: "目标 API 账号 ID".to_owned(),
-                    value_type: CommandParameterType::String,
-                    required: true,
-                    sensitive: false,
-                    default: None,
-                }],
+                parameters: vec![required_param("account-id", "目标 API 账号 ID", T::String)],
             },
         ],
     }
@@ -239,28 +170,26 @@ pub async fn handle(
 
 async fn run_list(
     engine: &QuotaEngine,
-    host: &gateway_plugin_sdk::client::HostClient,
+    host: &HostClient,
     args: &BTreeMap<String, CommandValue>,
 ) -> CommandResult {
     let provider = get_string(args, "provider");
     let exceeded_only = get_bool(args, "exceeded-only").unwrap_or(false);
-    match engine.get_overview(host, provider.as_deref()).await {
-        Ok(mut overview) => {
+    let result = engine
+        .get_overview(host, provider.as_deref())
+        .await
+        .map(|mut overview| {
             if exceeded_only {
                 overview.accounts.retain(|item| item.exceeded);
             }
-            match serde_json::to_string_pretty(&overview) {
-                Ok(json) => ok(format!("{json}\n")),
-                Err(_) => fail(1, "结果序列化失败\n".to_owned()),
-            }
-        }
-        Err(fault) => fail(1, format!("查询失败：{}\n", fault.message)),
-    }
+            overview
+        });
+    json_result(result, "查询失败")
 }
 
 async fn run_set_limit(
     engine: &QuotaEngine,
-    host: &gateway_plugin_sdk::client::HostClient,
+    host: &HostClient,
     args: &BTreeMap<String, CommandValue>,
 ) -> CommandResult {
     let Some(account_id) = get_string(args, "account-id") else {
@@ -270,11 +199,9 @@ async fn run_set_limit(
         return fail(2, "缺少必填参数 --mode\n".to_owned());
     };
     let policy_mode = match mode_raw.as_str() {
-        "unlimited" | "exempt" => PolicyMode::Unlimited,
+        "unlimited" => PolicyMode::Unlimited,
         "custom" => PolicyMode::Custom,
-        _ => {
-            return fail(2, "无效的 --mode，可选值：custom | unlimited\n".to_owned());
-        }
+        _ => return fail(2, "无效的 --mode，可选值：custom | unlimited\n".to_owned()),
     };
     let cycle = match get_string(args, "cycle").as_deref() {
         None => None,
@@ -309,12 +236,15 @@ async fn run_set_limit(
         return fail(2, "--stop-percent 必须在 50..=100 之间\n".to_owned());
     };
 
-    let any_probe_arg = args.contains_key("probe-enabled")
-        || args.contains_key("probe-vendor")
-        || args.contains_key("probe-interval")
-        || args.contains_key("auto-adjust-ratio")
-        || args.contains_key("use-upstream-grant")
-        || args.contains_key("group-hint");
+    let any_probe_arg = [
+        "probe-enabled",
+        "probe-vendor",
+        "probe-interval",
+        "auto-adjust-ratio",
+        "group-hint",
+    ]
+    .iter()
+    .any(|key| args.contains_key(*key));
 
     let probe_config = if any_probe_arg {
         let vendor = match get_string(args, "probe-vendor").as_deref() {
@@ -344,7 +274,6 @@ async fn run_set_limit(
             vendor,
             interval_minutes,
             auto_adjust_limit_by_ratio: auto_adjust,
-            use_upstream_grant_as_base: get_bool(args, "use-upstream-grant").unwrap_or(false),
             group_hint: get_string(args, "group-hint"),
         })
     } else {
@@ -364,39 +293,29 @@ async fn run_set_limit(
         probe_config,
     };
 
-    match engine.update_policy(host, input).await {
-        Ok(view) => match serde_json::to_string_pretty(&view) {
-            Ok(json) => ok(format!("{json}\n")),
-            Err(_) => fail(1, "结果序列化失败\n".to_owned()),
-        },
-        Err(fault) => fail(1, format!("设置失败：{}\n", fault.message)),
-    }
+    json_result(engine.update_policy(host, input).await, "设置失败")
 }
 
 async fn run_reset(
     engine: &QuotaEngine,
-    host: &gateway_plugin_sdk::client::HostClient,
+    host: &HostClient,
     args: &BTreeMap<String, CommandValue>,
 ) -> CommandResult {
     let Some(account_id) = get_string(args, "account-id") else {
         return fail(2, "缺少必填参数 --account-id\n".to_owned());
     };
     let reenable = get_bool(args, "reenable").unwrap_or(true);
-    match engine
-        .reset_account(host, &account_id, ResetReason::Cli, reenable)
-        .await
-    {
-        Ok(view) => match serde_json::to_string_pretty(&view) {
-            Ok(json) => ok(format!("{json}\n")),
-            Err(_) => fail(1, "结果序列化失败\n".to_owned()),
-        },
-        Err(fault) => fail(1, format!("重置失败：{}\n", fault.message)),
-    }
+    json_result(
+        engine
+            .reset_account(host, &account_id, ResetReason::Cli, reenable)
+            .await,
+        "重置失败",
+    )
 }
 
 async fn run_sync(
     engine: &QuotaEngine,
-    host: &gateway_plugin_sdk::client::HostClient,
+    host: &HostClient,
     args: &BTreeMap<String, CommandValue>,
 ) -> CommandResult {
     let result = match get_string(args, "account-id") {
@@ -413,29 +332,27 @@ async fn run_sync(
                 .await
         }
     };
-    match result {
-        Ok(report) => match serde_json::to_string_pretty(&report) {
-            Ok(json) => ok(format!("{json}\n")),
-            Err(_) => fail(1, "结果序列化失败\n".to_owned()),
-        },
-        Err(fault) => fail(1, format!("同步失败：{}\n", fault.message)),
-    }
+    json_result(result, "同步失败")
 }
 
 async fn run_probe(
     engine: &QuotaEngine,
-    host: &gateway_plugin_sdk::client::HostClient,
+    host: &HostClient,
     args: &BTreeMap<String, CommandValue>,
 ) -> CommandResult {
     let Some(account_id) = get_string(args, "account-id") else {
         return fail(2, "缺少必填参数 --account-id\n".to_owned());
     };
-    match engine.probe_account(host, &account_id).await {
-        Ok(view) => match serde_json::to_string_pretty(&view) {
+    json_result(engine.probe_account(host, &account_id).await, "探测失败")
+}
+
+fn json_result<T: Serialize>(result: Result<T, PluginFault>, fail_prefix: &str) -> CommandResult {
+    match result {
+        Ok(value) => match serde_json::to_string_pretty(&value) {
             Ok(json) => ok(format!("{json}\n")),
             Err(_) => fail(1, "结果序列化失败\n".to_owned()),
         },
-        Err(fault) => fail(1, format!("探测失败：{}\n", fault.message)),
+        Err(fault) => fail(1, format!("{fail_prefix}：{}\n", fault.message)),
     }
 }
 

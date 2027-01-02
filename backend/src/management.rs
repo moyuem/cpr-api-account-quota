@@ -6,11 +6,11 @@ use gateway_plugin_sdk::{
     },
     client::{TypedCall, TypedReply},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 use crate::{
-    engine::{QuotaEngine, ReconcileOptions, UpdatePolicyInput},
+    engine::{AccountQuotaView, QuotaEngine, ReconcileOptions, UpdatePolicyInput},
     model::ResetReason,
 };
 
@@ -47,64 +47,42 @@ const fn default_true() -> bool {
     true
 }
 
+fn json_route(method: &str, path: &str) -> ManagementRoute {
+    ManagementRoute {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        request_content_types: if method == "POST" {
+            vec![JSON_CONTENT_TYPE.to_owned()]
+        } else {
+            Vec::new()
+        },
+        response_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
+    }
+}
+
+fn resource(path: &str) -> ManagementResource {
+    ManagementResource {
+        path: path.to_owned(),
+        public: false,
+    }
+}
+
 #[must_use]
 pub fn registration() -> ManagementRegistration {
     ManagementRegistration {
         routes: vec![
-            ManagementRoute {
-                method: "GET".to_owned(),
-                path: "api/overview".to_owned(),
-                request_content_types: Vec::new(),
-                response_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-            },
-            ManagementRoute {
-                method: "POST".to_owned(),
-                path: "api/accounts/policy".to_owned(),
-                request_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-                response_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-            },
-            ManagementRoute {
-                method: "POST".to_owned(),
-                path: "api/accounts/reset".to_owned(),
-                request_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-                response_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-            },
-            ManagementRoute {
-                method: "POST".to_owned(),
-                path: "api/accounts/sync".to_owned(),
-                request_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-                response_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-            },
-            ManagementRoute {
-                method: "POST".to_owned(),
-                path: "api/accounts/toggle".to_owned(),
-                request_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-                response_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-            },
-            ManagementRoute {
-                method: "POST".to_owned(),
-                path: "api/accounts/probe".to_owned(),
-                request_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-                response_content_types: vec![JSON_CONTENT_TYPE.to_owned()],
-            },
+            json_route("GET", "api/overview"),
+            json_route("POST", "api/accounts/policy"),
+            json_route("POST", "api/accounts/reset"),
+            json_route("POST", "api/accounts/sync"),
+            json_route("POST", "api/accounts/toggle"),
+            json_route("POST", "api/accounts/probe"),
         ],
         resources: vec![
-            ManagementResource {
-                path: "assets/icon.svg".to_owned(),
-                public: false,
-            },
-            ManagementResource {
-                path: "web/index.html".to_owned(),
-                public: false,
-            },
-            ManagementResource {
-                path: "web/assets/app.js".to_owned(),
-                public: false,
-            },
-            ManagementResource {
-                path: "web/assets/app.css".to_owned(),
-                public: false,
-            },
+            resource("assets/icon.svg"),
+            resource("web/index.html"),
+            resource("web/assets/app.js"),
+            resource("web/assets/app.css"),
         ],
         pages: vec![ManagementPage {
             id: "quotas".to_owned(),
@@ -134,45 +112,36 @@ pub async fn handle(
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "api/overview") => {
             let provider = parse_query_param(&request.query, "provider");
-            match engine.get_overview(&host, provider.as_deref()).await {
-                Ok(data) => json_reply(200, &data),
-                Err(fault) => fault_reply(&fault),
-            }
+            reply_result(engine.get_overview(&host, provider.as_deref()).await)
         }
         ("POST", "api/accounts/policy") => {
-            match serde_json::from_slice::<UpdatePolicyInput>(&payload) {
-                Ok(body) => match engine.update_policy(&host, body).await {
-                    Ok(account) => json_reply(200, &json!({ "account": account })),
-                    Err(fault) => fault_reply(&fault),
-                },
-                Err(_) => json_reply(400, &json!({ "error": "请求参数格式无效" })),
-            }
+            let Ok(body) = parse_json_body::<UpdatePolicyInput>(&payload) else {
+                return bad_request("请求参数格式无效");
+            };
+            reply_account(engine.update_policy(&host, body).await)
         }
         ("POST", "api/accounts/reset") => {
-            match serde_json::from_slice::<ResetAccountBody>(&payload) {
-                Ok(body) => match engine
+            let Ok(body) = parse_json_body::<ResetAccountBody>(&payload) else {
+                return bad_request("重置请求参数无效");
+            };
+            reply_account(
+                engine
                     .reset_account(
                         &host,
                         &body.account_id,
                         ResetReason::ManualPlugin,
                         body.reenable,
                     )
-                    .await
-                {
-                    Ok(account) => json_reply(200, &json!({ "account": account })),
-                    Err(fault) => fault_reply(&fault),
-                },
-                Err(_) => json_reply(400, &json!({ "error": "重置请求参数无效" })),
-            }
+                    .await,
+            )
         }
         ("POST", "api/accounts/sync") => {
             let body: SyncAccountsBody = if payload.is_empty() {
                 SyncAccountsBody::default()
+            } else if let Ok(parsed) = parse_json_body(&payload) {
+                parsed
             } else {
-                match serde_json::from_slice(&payload) {
-                    Ok(parsed) => parsed,
-                    Err(_) => return json_reply(400, &json!({ "error": "对账请求参数无效" })),
-                }
+                return bad_request("对账请求参数无效");
             };
             // 单账号同步只串行化该账号；全量同步不含上游探测，遇维护对账进行中返回 409
             let result = match body.account_id.as_deref() {
@@ -189,27 +158,48 @@ pub async fn handle(
             }
         }
         ("POST", "api/accounts/toggle") => {
-            match serde_json::from_slice::<ToggleAccountBody>(&payload) {
-                Ok(body) => match engine
+            let Ok(body) = parse_json_body::<ToggleAccountBody>(&payload) else {
+                return bad_request("启停请求参数无效");
+            };
+            reply_account(
+                engine
                     .toggle_account_enabled(&host, &body.account_id, body.enabled)
-                    .await
-                {
-                    Ok(account) => json_reply(200, &json!({ "account": account })),
-                    Err(fault) => fault_reply(&fault),
-                },
-                Err(_) => json_reply(400, &json!({ "error": "启停请求参数无效" })),
-            }
+                    .await,
+            )
         }
         ("POST", "api/accounts/probe") => {
-            match serde_json::from_slice::<ProbeAccountBody>(&payload) {
-                Ok(body) => match engine.probe_account(&host, &body.account_id).await {
-                    Ok(account) => json_reply(200, &json!({ "account": account })),
-                    Err(fault) => fault_reply(&fault),
-                },
-                Err(_) => json_reply(400, &json!({ "error": "上游探测请求参数无效" })),
-            }
+            let Ok(body) = parse_json_body::<ProbeAccountBody>(&payload) else {
+                return bad_request("上游探测请求参数无效");
+            };
+            reply_account(engine.probe_account(&host, &body.account_id).await)
         }
         _ => json_reply(404, &json!({ "error": "未找到管理路由" })),
+    }
+}
+
+fn parse_json_body<T: DeserializeOwned>(payload: &[u8]) -> Result<T, serde_json::Error> {
+    serde_json::from_slice(payload)
+}
+
+fn bad_request(message: &str) -> Result<TypedReply<ManagementResponse>, PluginFault> {
+    json_reply(400, &json!({ "error": message }))
+}
+
+fn reply_result<T: Serialize>(
+    result: Result<T, PluginFault>,
+) -> Result<TypedReply<ManagementResponse>, PluginFault> {
+    match result {
+        Ok(data) => json_reply(200, &data),
+        Err(fault) => fault_reply(&fault),
+    }
+}
+
+fn reply_account(
+    result: Result<AccountQuotaView, PluginFault>,
+) -> Result<TypedReply<ManagementResponse>, PluginFault> {
+    match result {
+        Ok(account) => json_reply(200, &json!({ "account": account })),
+        Err(fault) => fault_reply(&fault),
     }
 }
 

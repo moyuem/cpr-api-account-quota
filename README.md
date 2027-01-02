@@ -17,7 +17,7 @@
   - **自定义首个周期**：支持指定首个周期剩余天数（如本周只剩 4 天则填 `4`，4 天后自动首次重置，后续自动按完整 7 天/自然月滚动）。
   - 支持预警比例（`warningPercent`）与提前止损比例（`stopPercent`），并显式统计或按兜底单价折算无宿主定价（`cost = unknown`）的请求。
 - **上游 API Key 余额查询与倍率自动探测（可选）**：
-  - 经宿主受管账号代理（`HostClient::account_http`）查询常见上游余额与倍率：
+  - 经宿主受管账号代理（`HostClient::http().account`）查询常见上游余额与倍率：
     - **New API / One API / Veloera**：查询 `/api/usage/token/`、`/api/status`（`quota_per_unit`）与 `/api/pricing`（`group_ratio`），并在令牌接口未开放时回退 OpenAI 兼容账单并自动识别 `100000000` 无限额哨兵值；
     - **Sub2API**：查询 `/v1/usage` 与 `/v1/sub2api/billing`（`balance` / `subscription` / `rate_multiplier`）；
     - **上游 CPR 网关**：查询 `/v1/usage`；
@@ -25,8 +25,8 @@
   - **上游余额 ÷ 倍率自动限额（探测点锚定 + 实测反推倍率）**：开启「按上游余额 ÷ 倍率自动计算金额上限」后无需手填金额上限（勾选后禁用手填输入框）；每次探测按 `生效金额上限 = 探测时刻周期已用 + 上游剩余余额 ÷ 倍率` 计算，并在有真实消费后自动按 `Δ上游已用 ÷ Δ本地计价` 实测反推综合倍率（优先于静态 `/api/pricing`，无视 `model_ratio` 折扣与隐藏分组；未校准且无接口倍率时默认 `1x`）。
   - **低频定时轮询**：默认每 **15 分钟** 探测一次（可全局或单账号调整，范围 `5–1440` 分钟），并支持随时点击「查余额/倍率」手动触发。
 - **调度过滤为主、原生停用兜底**：
-  - 限额拦截以 `scheduler v4` `DelegateFiltered` 为准，调度器只读进程内快照，稳态下不发起任何宿主回调；
-  - 可选在触顶时经 `dispatch_http` 停用原生账号作为兜底；管理员在本周期内手动启用后，插件不再与其对抗；
+  - 限额拦截以 `scheduler v6` `Delegate { rules: [Exclude] }` 为准，调度器只读进程内快照，稳态下不发起任何宿主回调；
+  - 可选在触顶时经 `admin().dispatch` 停用原生账号作为兜底；管理员在本周期内手动启用后，插件不再与其对抗；
   - 重置入口：**插件管理页**、**CLI**；「原生账号重新启用即清零」改为显式开关（默认关闭）。
 - **实时累计 + 周期权威对账 + 状态平滑迁移**：
   - `observer v2` 实时增量只保存在进程内存，不逐请求写库；`maintenance` 约每 30 秒按单调水位增量扫描宿主权威用量补漏；
@@ -39,12 +39,12 @@
 | 项目 | 说明 |
 | --- | --- |
 | 插件 ID | `cpr-community.api-account-quota` |
-| 插件版本 | `0.1.7` |
+| 插件版本 | `0.2.0` |
 | 清单 / 协议版本 | `manifestVersion: 2` / `protocolVersion: 9` |
-| 兼容宿主版本 | `codex-proxy-rs >=3.70.0, <4.0.0`（覆盖最新 `v3.70.0` 与后续 `<4.0.0` 正式版） |
-| 固定 SDK / CLI 提交 | `e110812fe1b6726459ce709ec11e7cb4f59c9643` |
+| 兼容宿主版本 | `codex-proxy-rs >=3.72.0-rc.2, <4.0.0`（覆盖 `v3.72.0-rc.2+` 与后续 `<4.0.0` 正式版；`v3.70.0`/`v3.71.0` 请使用 `v0.1.7`） |
+| 固定 SDK / CLI 提交 | `3ba32a0be4d941e073207a4a6a8064304f83c9de` |
 | 预构建目标平台 | `x86_64-unknown-linux-gnu`（可按需自行交叉编译 ARM64 / macOS） |
-| 声明扩展能力 | `scheduler (v4)`、`observer (v2)`、`maintenance (v1)`、`management (v2)`、`command_line (v1)` |
+| 声明扩展能力 | `scheduler (v6)`、`observer (v2)`、`maintenance (v1)`、`management (v2)`、`command_line (v1)` |
 | 私有状态命名空间 | `account_quotas`（策略，schema v3，可自 v1 / v2 迁移）、`quota_ledgers`（对账账本，v1）、`quota_probes`（探测快照，schema v3，可自 v1 / v2 迁移） |
 
 ---
@@ -136,7 +136,7 @@ codex-proxy-rs plugin <instance-id> sync
 
 ---
 
-## 架构说明（v0.1.7）
+## 架构说明（v0.2.0）
 
 - **状态拆分**：策略（含周期排期与原生停用标记）、对账账本、探测快照分别存放在三个命名空间，按变更频率独立写入；倍率折算后的金额上限是派生值，只在评估时计算，不回写用户策略。
 - **单写者**：每个插件实例只有一个进程，进程内缓存即权威视图；每个账号一把写锁，写入直接以缓存版本做 CAS，冲突时才回源。

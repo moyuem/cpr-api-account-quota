@@ -40,8 +40,8 @@ use crate::{
 };
 
 pub use commands::{ProbeConfigInput, UpdatePolicyInput};
-pub use reconcile::{ReconcileOptions, SyncReport};
-pub use views::{AccountQuotaStatus, AccountQuotaView, OverviewResponse, OverviewSummary};
+pub use reconcile::ReconcileOptions;
+pub use views::AccountQuotaView;
 
 pub struct QuotaEngine {
     config: Arc<PluginConfig>,

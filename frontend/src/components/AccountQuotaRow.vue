@@ -1,15 +1,22 @@
 <script setup lang="ts">
 import type {
   AccountQuotaView,
-  CycleMode,
   LimitDimension,
-  PolicyMode,
-  ProbeStatus,
-  ResetReason,
   UpdatePolicyPayload,
-  UpstreamVendor,
 } from '../api/modules/quotas'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
+import {
+  calcRatio,
+  cycleLabel,
+  dimensionLabel,
+  formatNumber,
+  formatTime,
+  probeStatusBadge,
+  reasonLabel,
+  statusBadge,
+  vendorLabel,
+} from '../utils/format'
+import PolicyEditorPanel from './PolicyEditorPanel.vue'
 
 const props = defineProps<{
   account: AccountQuotaView
@@ -18,11 +25,11 @@ const props = defineProps<{
   autoResetOnNativeReenable: boolean
   defaultProbeIntervalMinutes: number
   timezoneOffsetMinutes: number
+  onSavePolicy: (payload: UpdatePolicyPayload) => Promise<boolean>
+  onResetQuota: (accountId: string, reenable: boolean) => Promise<boolean>
 }>()
 
 const emit = defineEmits<{
-  savePolicy: [payload: UpdatePolicyPayload]
-  resetQuota: [accountId: string, reenable: boolean]
   toggleEnabled: [accountId: string, enabled: boolean]
   probeUpstream: [accountId: string]
 }>()
@@ -30,62 +37,9 @@ const emit = defineEmits<{
 const editorOpen = ref(false)
 const confirmResetOpen = ref(false)
 const reenableOnReset = ref(true)
-const validationError = ref('')
-
-const draft = reactive<{
-  policyMode: PolicyMode
-  cycle: CycleMode
-  firstCycleDays: string
-  maxAmount: string
-  maxTotalTokens: string
-  maxRequests: string
-  stopPercent: string
-  probeEnabled: boolean
-  probeVendor: UpstreamVendor
-  probeIntervalMinutes: string
-  autoAdjustLimitByRatio: boolean
-  groupHint: string
-}>({
-  policyMode: 'unlimited',
-  cycle: 'manual',
-  firstCycleDays: '',
-  maxAmount: '',
-  maxTotalTokens: '',
-  maxRequests: '',
-  stopPercent: '',
-  probeEnabled: false,
-  probeVendor: 'auto',
-  probeIntervalMinutes: '',
-  autoAdjustLimitByRatio: false,
-  groupHint: '',
-})
-
-function syncDraftFromAccount() {
-  const acc = props.account
-  draft.policyMode = acc.policyMode
-  draft.cycle = acc.customPolicy?.cycle ?? 'manual'
-  draft.firstCycleDays = ''
-  draft.maxAmount = acc.customPolicy?.maxAmount ?? ''
-  draft.maxTotalTokens = acc.customPolicy?.maxTotalTokens != null ? String(acc.customPolicy.maxTotalTokens) : ''
-  draft.maxRequests = acc.customPolicy?.maxRequests != null ? String(acc.customPolicy.maxRequests) : ''
-  draft.stopPercent = acc.customPolicy?.stopPercent != null ? String(acc.customPolicy.stopPercent) : ''
-  draft.probeEnabled = acc.probeConfig.enabled
-  draft.probeVendor = acc.probeConfig.vendor
-  draft.probeIntervalMinutes = acc.probeConfig.intervalMinutes != null ? String(acc.probeConfig.intervalMinutes) : ''
-  draft.autoAdjustLimitByRatio = acc.probeConfig.autoAdjustLimitByRatio
-  draft.groupHint = acc.probeConfig.groupHint ?? ''
-  validationError.value = ''
-}
-
-watch(() => props.account, () => {
-  if (!editorOpen.value)
-    syncDraftFromAccount()
-})
 
 function toggleEditor() {
   confirmResetOpen.value = false
-  if (!editorOpen.value)
-    syncDraftFromAccount()
   editorOpen.value = !editorOpen.value
 }
 
@@ -95,243 +49,22 @@ function toggleResetConfirm() {
   confirmResetOpen.value = !confirmResetOpen.value
 }
 
-const firstResetPreview = computed(() => {
-  if (draft.policyMode !== 'custom' || draft.cycle === 'manual')
-    return ''
-  const now = Date.now()
-  const dayMs = 86_400_000
-  const rawDays = draft.firstCycleDays.trim()
-  if (rawDays !== '') {
-    if (!/^\d+$/.test(rawDays))
-      return ''
-    const days = Number(rawDays)
-    if (days >= 1 && days <= 365) {
-      return formatTime(now + days * dayMs)
-    }
-    return ''
+async function submitReset() {
+  const ok = await props.onResetQuota(props.account.accountId, reenableOnReset.value)
+  if (ok) {
+    confirmResetOpen.value = false
   }
-  if (draft.cycle === 'daily')
-    return formatTime(now + dayMs)
-  if (draft.cycle === 'weekly')
-    return formatTime(now + 7 * dayMs)
-  // 自然月：按配置时区推算下个月 1 日 00:00
-  const offsetMs = props.timezoneOffsetMinutes * 60_000
-  const local = new Date(now + offsetMs)
-  const nextMonthStartUtc = Date.UTC(local.getUTCFullYear(), local.getUTCMonth() + 1, 1, 0, 0, 0) - offsetMs
-  return formatTime(nextMonthStartUtc)
-})
-
-function submitPolicy() {
-  validationError.value = ''
-
-  let probeInterval: number | null = null
-  const intervalRaw = draft.probeIntervalMinutes.trim()
-  if (intervalRaw !== '') {
-    if (!/^\d+$/.test(intervalRaw)) {
-      validationError.value = '上游探测间隔必须是 5-1440 的整数（分钟）'
-      return
-    }
-    probeInterval = Number(intervalRaw)
-    if (probeInterval < 5 || probeInterval > 1440) {
-      validationError.value = '上游探测间隔必须在 5 到 1440 分钟之间'
-      return
-    }
-  }
-
-  const groupHint = draft.groupHint.trim()
-  if (groupHint.length > 64) {
-    validationError.value = '上游分组名称提示不能超过 64 个字符'
-    return
-  }
-
-  const payload: UpdatePolicyPayload = {
-    accountId: props.account.accountId,
-    policyMode: draft.policyMode,
-    probeConfig: {
-      enabled: draft.probeEnabled || draft.autoAdjustLimitByRatio,
-      vendor: draft.probeVendor,
-      intervalMinutes: probeInterval,
-      autoAdjustLimitByRatio: draft.autoAdjustLimitByRatio,
-      useUpstreamGrantAsBase: false,
-      groupHint: groupHint === '' ? null : groupHint,
-    },
-  }
-
-  if (draft.policyMode === 'custom') {
-    const amountRaw = draft.autoAdjustLimitByRatio ? '' : draft.maxAmount.trim()
-    if (amountRaw !== '' && !/^\d+(?:\.\d{1,9})?$/.test(amountRaw)) {
-      validationError.value = '金额上限必须是非负十进制数字（最多 9 位小数）'
-      return
-    }
-
-    let firstCycleDays: number | null = null
-    const firstDaysRaw = draft.firstCycleDays.trim()
-    if (draft.cycle !== 'manual' && firstDaysRaw !== '') {
-      if (!/^\d+$/.test(firstDaysRaw)) {
-        validationError.value = '首个周期剩余天数必须是 1-365 的正整数'
-        return
-      }
-      firstCycleDays = Number(firstDaysRaw)
-      if (firstCycleDays < 1 || firstCycleDays > 365) {
-        validationError.value = '首个周期剩余天数必须在 1 到 365 天之间'
-        return
-      }
-    }
-
-    const tokensRaw = draft.maxTotalTokens.trim()
-    let maxTotalTokens: number | null = null
-    if (tokensRaw !== '') {
-      if (!/^\d+$/.test(tokensRaw)) {
-        validationError.value = '总 Token 上限必须是非负整数'
-        return
-      }
-      maxTotalTokens = Number(tokensRaw)
-      if (!Number.isSafeInteger(maxTotalTokens)) {
-        validationError.value = '总 Token 上限超出安全整数范围'
-        return
-      }
-    }
-
-    const reqRaw = draft.maxRequests.trim()
-    let maxRequests: number | null = null
-    if (reqRaw !== '') {
-      if (!/^\d+$/.test(reqRaw)) {
-        validationError.value = '请求次数上限必须是非负整数'
-        return
-      }
-      maxRequests = Number(reqRaw)
-      if (!Number.isSafeInteger(maxRequests)) {
-        validationError.value = '请求次数上限超出安全整数范围'
-        return
-      }
-    }
-
-    const stopRaw = draft.stopPercent.trim()
-    let stopPercent: number | null = null
-    if (stopRaw !== '') {
-      if (!/^\d+$/.test(stopRaw)) {
-        validationError.value = '停止比例必须是 50-100 的整数'
-        return
-      }
-      stopPercent = Number(stopRaw)
-      if (stopPercent < 50 || stopPercent > 100) {
-        validationError.value = '停止比例必须在 50 到 100 之间'
-        return
-      }
-    }
-
-    payload.cycle = draft.cycle
-    payload.firstCycleDays = firstCycleDays
-    payload.maxAmount = amountRaw === '' ? null : amountRaw
-    payload.maxTotalTokens = maxTotalTokens
-    payload.maxRequests = maxRequests
-    payload.stopPercent = stopPercent
-  }
-
-  emit('savePolicy', payload)
-  editorOpen.value = false
 }
 
-function submitReset() {
-  emit('resetQuota', props.account.accountId, reenableOnReset.value)
-  confirmResetOpen.value = false
-}
-
-const statusMeta = computed(() => {
-  switch (props.account.status) {
-    case 'exceeded':
-      return { label: '已触顶停止', cls: 'aq-badge-danger' }
-    case 'warning':
-      return { label: '接近上限', cls: 'aq-badge-warning' }
-    case 'normal':
-      return { label: '受限正常', cls: 'aq-badge-success' }
-    default:
-      return { label: '不限额', cls: 'aq-badge-neutral' }
-  }
-})
+const statusMeta = computed(() => statusBadge(props.account.status))
 
 const policyModeLabel = computed(() =>
   props.account.policyMode === 'custom' ? '自定义限额' : '不限额',
 )
 
-const cycleLabel = computed(() => {
-  if (props.account.policyMode !== 'custom')
-    return '不自动重置'
-  switch (props.account.effectivePolicy.cycle) {
-    case 'daily':
-      return '每日（24小时）'
-    case 'weekly':
-      return '每周（7天）'
-    case 'monthly':
-      return '每月（自然月）'
-    default:
-      return '手动重置'
-  }
-})
-
-function reasonLabel(reason: ResetReason): string {
-  switch (reason) {
-    case 'manual_plugin':
-      return '管理页手动重置'
-    case 'native_reenable':
-      return '原生账号选项联动重置'
-    case 'scheduled_cycle':
-      return '定时周期自动重置'
-    case 'cli':
-      return 'CLI 命令重置'
-    default:
-      return '初始建立'
-  }
-}
-
-function dimensionLabel(dim: LimitDimension): string {
-  switch (dim) {
-    case 'amount':
-      return '金额'
-    case 'total_tokens':
-      return '总 Token'
-    case 'requests':
-      return '请求次数'
-  }
-}
-
-function vendorLabel(vendor: string | null): string {
-  switch (vendor) {
-    case 'newapi':
-      return 'New API / One API'
-    case 'sub2api':
-      return 'Sub2API'
-    case 'cpr':
-      return '上游 CPR'
-    case 'openai':
-      return 'OpenAI 官方'
-    case 'openai_compat':
-      return 'OpenAI 兼容账单'
-    default:
-      return '未知上游'
-  }
-}
-
-function probeStatusBadge(status: ProbeStatus): { label: string, cls: string } {
-  switch (status) {
-    case 'ok':
-      return { label: '探测成功', cls: 'aq-badge-success' }
-    case 'partial':
-      return { label: '部分命中', cls: 'aq-badge-warning' }
-    case 'unsupported':
-      return { label: '上游不支持', cls: 'aq-badge-neutral' }
-    case 'account_disabled':
-      return { label: '账号已停用', cls: 'aq-badge-warning' }
-    default:
-      return { label: '探测失败', cls: 'aq-badge-danger' }
-  }
-}
-
-function calcRatio(used: number, limit: number | null): number {
-  if (!limit || limit <= 0)
-    return 0
-  return Math.min(100, Math.round((used / limit) * 1000) / 10)
-}
+const activeCycleLabel = computed(() =>
+  cycleLabel(props.account.policyMode, props.account.effectivePolicy.cycle),
+)
 
 const amountPercent = computed(() => {
   const limit = props.account.effectivePolicy.maxAmount
@@ -360,16 +93,6 @@ function barColorClass(percent: number, dimension: LimitDimension): string {
   if (percent >= props.account.effectivePolicy.warningPercent)
     return 'bar-warning'
   return 'bar-primary'
-}
-
-function formatNumber(n: number): string {
-  return new Intl.NumberFormat('zh-CN').format(n)
-}
-
-function formatTime(ms: number | null): string {
-  if (!ms)
-    return '—'
-  return new Date(ms).toLocaleString('zh-CN', { hour12: false })
 }
 </script>
 
@@ -401,7 +124,7 @@ function formatTime(ms: number | null): string {
           <span class="aq-mono">{{ account.accountId }}</span>
           <span v-if="account.email">· {{ account.email }}</span>
           <span>· {{ policyModeLabel }}</span>
-          <span>· {{ cycleLabel }}</span>
+          <span>· {{ activeCycleLabel }}</span>
           <span v-if="account.policyMode === 'custom' && account.effectivePolicy.stopPercent < 100">
             · 提前止损 {{ account.effectivePolicy.stopPercent }}%
           </span>
@@ -582,6 +305,12 @@ function formatTime(ms: number | null): string {
             （{{ account.probeSnapshot.ratioSource }}）
           </span>
         </span>
+        <span v-else-if="account.probeSnapshot.effectiveRatio" class="probe-kv">
+          沿用倍率：<strong class="aq-mono">{{ account.probeSnapshot.effectiveRatio }}x</strong>
+          <span v-if="account.probeSnapshot.effectiveRatioSource" class="probe-muted">
+            （{{ account.probeSnapshot.effectiveRatioSource }}）
+          </span>
+        </span>
         <span v-else-if="account.probeSnapshot.totalUsed !== null" class="probe-kv probe-muted">
           倍率：待消费 ≥ 0.01 后实测校准（当前默认 1x）
         </span>
@@ -620,154 +349,21 @@ function formatTime(ms: number | null): string {
           取消
         </button>
         <button type="button" class="aq-btn aq-btn-sm aq-btn-primary" :disabled="busy" @click="submitReset">
-          确认重置额度
+          {{ busy ? '重置中...' : '确认重置额度' }}
         </button>
       </div>
     </div>
 
     <!-- 内联限额与上游探测编辑面板 -->
-    <div v-if="editorOpen" class="inline-panel">
-      <div class="inline-panel-title">配置账号额度策略</div>
-      <div class="form-grid">
-        <label class="field">
-          <span>策略模式</span>
-          <select v-model="draft.policyMode" class="aq-select">
-            <option value="custom">自定义限额</option>
-            <option value="unlimited">不限额</option>
-          </select>
-        </label>
-
-        <template v-if="draft.policyMode === 'custom'">
-          <label class="field">
-            <span>重置周期（从保存策略起算）</span>
-            <select v-model="draft.cycle" class="aq-select">
-              <option value="manual">手动重置（不自动清零）</option>
-              <option value="daily">每日（24 小时）</option>
-              <option value="weekly">每周（7 天）</option>
-              <option value="monthly">每月（自然月）</option>
-            </select>
-          </label>
-
-          <label v-if="draft.cycle !== 'manual'" class="field">
-            <span>首个周期剩余天数（选填，例如剩 4 天填 4）</span>
-            <input
-              v-model="draft.firstCycleDays"
-              class="aq-input aq-mono"
-              type="text"
-              placeholder="留空按完整周期；重设请填 1-365"
-            />
-            <span v-if="firstResetPreview" class="field-hint">
-              保存后预计首次重置：{{ firstResetPreview }}
-            </span>
-          </label>
-
-          <label class="field">
-            <span>金额上限（留空或 0 不限）</span>
-            <input
-              v-model="draft.maxAmount"
-              class="aq-input aq-mono"
-              type="text"
-              :disabled="draft.autoAdjustLimitByRatio"
-              :placeholder="draft.autoAdjustLimitByRatio ? '已由上游余额 ÷ 倍率自动计算' : '例如 20 或 12.5'"
-            />
-            <span v-if="draft.autoAdjustLimitByRatio" class="field-hint">
-              已启用上游自动限额：生效上限 = 探测时刻已用 + 上游剩余余额 ÷ 倍率（优先使用实测反推倍率，未校准时取接口倍率或默认 1x）
-            </span>
-          </label>
-
-          <label class="field">
-            <span>总 Token 上限（留空或 0 不限）</span>
-            <input
-              v-model="draft.maxTotalTokens"
-              class="aq-input aq-mono"
-              type="text"
-              placeholder="例如 5000000"
-            />
-          </label>
-
-          <label class="field">
-            <span>请求次数上限（留空或 0 不限）</span>
-            <input
-              v-model="draft.maxRequests"
-              class="aq-input aq-mono"
-              type="text"
-              placeholder="例如 1000"
-            />
-          </label>
-
-          <label class="field">
-            <span>停止比例 %（50-100，留空沿用全局）</span>
-            <input
-              v-model="draft.stopPercent"
-              class="aq-input aq-mono"
-              type="text"
-              placeholder="例如 95"
-            />
-          </label>
-        </template>
-      </div>
-
-      <div class="sub-section">
-        <div class="inline-panel-title">上游余额与倍率探测（可选）</div>
-        <div class="checkbox-group">
-          <label class="checkbox-row">
-            <input v-model="draft.probeEnabled" type="checkbox" />
-            <span>开启定时查询 API Key 上游余额（支持 New API / One API / Sub2API / 上游 CPR / OpenAI 兼容）</span>
-          </label>
-          <label class="checkbox-row">
-            <input v-model="draft.autoAdjustLimitByRatio" type="checkbox" />
-            <span>按上游余额 ÷ 倍率自动计算金额上限（无需手填金额上限；自动按 Δ上游已用 ÷ Δ本地计价 实测校准真实倍率，未校准时默认 1x）</span>
-          </label>
-          <span v-if="draft.autoAdjustLimitByRatio && draft.policyMode !== 'custom'" class="field-hint">
-            提示：当前为「不限额」模式，仅展示探测到的余额与倍率；切换为「自定义限额」后才会自动应用金额上限。
-          </span>
-        </div>
-
-        <div v-if="draft.probeEnabled || draft.autoAdjustLimitByRatio" class="form-grid">
-          <label class="field">
-            <span>上游系统类型</span>
-            <select v-model="draft.probeVendor" class="aq-select">
-              <option value="auto">自动识别</option>
-              <option value="newapi">New API / One API</option>
-              <option value="sub2api">Sub2API</option>
-              <option value="cpr">上游 CPR（/v1/usage）</option>
-              <option value="openai">OpenAI 官方 / 兼容账单</option>
-            </select>
-          </label>
-
-          <label class="field">
-            <span>定时探测间隔（分钟，5-1440）</span>
-            <input
-              v-model="draft.probeIntervalMinutes"
-              class="aq-input aq-mono"
-              type="text"
-              :placeholder="`留空使用默认 ${defaultProbeIntervalMinutes} 分钟`"
-            />
-          </label>
-
-          <label class="field">
-            <span>上游分组名提示（选填，供 New API 匹配 group_ratio）</span>
-            <input
-              v-model="draft.groupHint"
-              class="aq-input"
-              type="text"
-              placeholder="例如 default 或 vip"
-            />
-          </label>
-        </div>
-      </div>
-
-      <div v-if="validationError" class="field-error">{{ validationError }}</div>
-
-      <div class="inline-panel-actions">
-        <button type="button" class="aq-btn aq-btn-sm" :disabled="busy" @click="editorOpen = false">
-          取消
-        </button>
-        <button type="button" class="aq-btn aq-btn-sm aq-btn-primary" :disabled="busy" @click="submitPolicy">
-          保存限额策略
-        </button>
-      </div>
-    </div>
+    <PolicyEditorPanel
+      v-if="editorOpen"
+      :account="account"
+      :busy="busy"
+      :default-probe-interval-minutes="defaultProbeIntervalMinutes"
+      :timezone-offset-minutes="timezoneOffsetMinutes"
+      :on-save-policy="onSavePolicy"
+      @close="editorOpen = false"
+    />
   </article>
 </template>
 
@@ -972,50 +568,12 @@ function formatTime(ms: number | null): string {
   color: var(--aq-text-2);
 }
 
-.sub-section {
-  border-top: 1px solid var(--aq-border);
-  padding-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.checkbox-group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
 .checkbox-row {
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 13px;
   cursor: pointer;
-}
-
-.form-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-  gap: 10px;
-}
-
-.field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--aq-text-2);
-}
-
-.field-hint {
-  font-size: 11px;
-  color: var(--aq-text-3);
-}
-
-.field-error {
-  font-size: 12px;
-  color: var(--aq-danger);
 }
 
 .inline-panel-actions {

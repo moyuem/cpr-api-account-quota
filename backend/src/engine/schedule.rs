@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use gateway_plugin_sdk::{
     PluginFault,
-    call::policy::{AccountScheduleDecision, AccountScheduleRequest, AccountScheduleRole},
+    call::policy::{
+        AccountScheduleDecision, AccountScheduleRequest, AccountScheduleRole, AccountScheduleRule,
+    },
     client::HostClient,
 };
 
@@ -26,7 +28,7 @@ impl QuotaEngine {
     ) -> Result<AccountScheduleDecision, PluginFault> {
         let now_ms = now_utc_ms();
         let deadline = Instant::now() + COLD_LOAD_BUDGET;
-        let mut excluded = Vec::new();
+        let mut rules = Vec::new();
 
         for candidate in &request.candidates {
             let account_id = candidate.account_id.as_str();
@@ -54,16 +56,12 @@ impl QuotaEngine {
             {
                 continue;
             }
-            excluded.push(candidate.account_id.clone());
+            rules.push(AccountScheduleRule::Exclude {
+                account_id: candidate.account_id.clone(),
+            });
         }
 
-        Ok(if excluded.is_empty() {
-            AccountScheduleDecision::Delegate
-        } else {
-            AccountScheduleDecision::DelegateFiltered {
-                exclude_account_ids: excluded,
-            }
-        })
+        Ok(AccountScheduleDecision::Delegate { rules })
     }
 
     fn exceeded_from_cache(&self, account_id: &str, now_ms: i64) -> Option<bool> {

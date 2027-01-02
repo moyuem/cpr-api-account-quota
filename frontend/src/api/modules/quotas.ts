@@ -24,7 +24,6 @@ export interface PluginConfig {
 export interface CustomQuotaPolicy {
   cycle: CycleMode
   maxAmount: string | null
-  baseAmount: string | null
   maxTotalTokens: number | null
   maxRequests: number | null
   stopPercent: number | null
@@ -49,7 +48,6 @@ export interface ProbeConfig {
   vendor: UpstreamVendor
   intervalMinutes: number | null
   autoAdjustLimitByRatio: boolean
-  useUpstreamGrantAsBase: boolean
   groupHint: string | null
 }
 
@@ -136,7 +134,6 @@ export interface ProbeConfigPayload {
   vendor: UpstreamVendor
   intervalMinutes?: number | null
   autoAdjustLimitByRatio: boolean
-  useUpstreamGrantAsBase?: boolean
   groupHint?: string | null
 }
 
